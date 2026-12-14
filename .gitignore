@@ -1,0 +1,10 @@
+trial/
+.venv/
+node_modules/
+runs/
+models/
+*.io
+__pycache__/
+.pytest_cache/
+.env*
+*.egg-info/

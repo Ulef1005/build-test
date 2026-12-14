@@ -1,0 +1,99 @@
+# Build Test
+
+**Can AI models follow building instructions?** This project uses builds from LEGO® sets to evaluate the performance of large language models (LLMs).
+
+An AI model gets a box of bricks and one instruction picture per step. It builds the model brick by brick with tool calls, sees its own build after each try and may correct itself twice per step. Mistakes stay in the build, as on a real table. A separate program then compares the result with the original, brick by brick.
+
+The test shows how well an AI model can
+
+- read a picture and find what is new in it,
+- turn that into exact places and directions in space,
+- notice and fix its own mistakes,
+- stay accurate over many steps that build on each other.
+
+**Status:** early version. It runs one build from start to finish offline. No AI model has been tested yet.
+
+## How it works
+
+1. `buildtest.prep` turns a 3D file into a box of bricks, one picture per step (front and back view, new bricks in pink) and the solution.
+2. `buildtest.build` lets an AI model build. It reads only the box and the pictures, never the solution. It tells the AI model about physical problems, such as overlapping bricks, but never whether a brick is right.
+3. `buildtest.score` compares the build with the solution.
+
+## What is scored
+
+- **Right bricks:** right part, colour, place and turn, within 4 LDraw units (a stud is 20 wide). Results for 8 and 20 units are listed too. Where the whole build stands does not matter.
+- **Steps before the first mistake.**
+- **Kinds of mistakes:** wrong brick, colour, place or turn, missing, extra.
+- **Corrections:** how often a second try fixed a mistake or made it worse.
+
+A fake player that knows the solution must score 100 percent. One that puts the right bricks in random places shows what luck gives.
+
+## Known limits
+
+- The original 3D files can be downloaded by anyone, so an AI model may have seen them in training.
+- The physics check finds overlaps only between plain bricks, plates and tiles.
+- The test builds are not part of this repo.
+
+## Setup
+
+1. Python 3.13, then:
+
+       python3.13 -m venv .venv
+       .venv/bin/pip install -e '.[dev]'
+
+2. For pictures: Node.js and the `three` package (`npm install` in the repo).
+3. Environment variables:
+   - `LDRAW_DIR`: the LDraw parts library (read only). Needed by prep, the
+     physics check and the tests that use real parts.
+   - `BUILDTEST_MODELS`: the folder of private models. Never committed.
+   - `CHROME` (optional): path to Chrome, for pictures.
+   - `BUILDTEST_CACHE` (optional): picture cache folder.
+   - `OPENROUTER_API_KEY`: only for the paid client. Tests never need it.
+
+## Commands
+
+Prepare a model (writes `truth.ldr`, `task.json`, `steps/NNN.png`):
+
+    .venv/bin/python -m buildtest.prep <FILE.io> --name <NAME> --drop <PART> --out <DIR> --check
+
+Same, without pictures (no Chrome needed):
+
+    .venv/bin/python -m buildtest.prep <FILE.io> --name <NAME> --out <DIR> --no-pictures
+
+Run the builder with a mock LLM (placements come from a script file):
+
+    .venv/bin/python -m buildtest.build <DIR> --llm mock:oracle --script <FILE.json> --run 1 --out <RUNS>
+
+Run the builder with the paid client (calls a paid service; `--max-cost` is required):
+
+    .venv/bin/python -m buildtest.build <DIR> --llm openrouter:<MODEL_ID> --max-cost <USD> --run 1 --out <RUNS>
+
+Make a mock script from the truth (`oracle` or `random`):
+
+    .venv/bin/python -m buildtest.score --make-script <DIR> --kind oracle --seed 0 --out <FILE.json>
+
+Score a run:
+
+    .venv/bin/python -m buildtest.score <DIR> <RUN_FOLDER>
+
+The gate, also run on GitHub: `scripts/check.sh`.
+
+Tests (tests that need Chrome, the library or private models skip when they are missing):
+
+    LDRAW_DIR=<path> .venv/bin/python -m pytest -q
+
+## Output
+
+- prep: `truth.ldr` (flat, with `0 STEP` lines), `task.json`, `steps/NNN.png`.
+- build: `RUNS/<model>/<llm>/<run>/` with `build.ldr` (saved after each step),
+  `log.jsonl` (every reply and tool call), `attempts.json`, `summary.json` and `run.json` (code version,
+  hashes of task, pictures and rules, limits). `--resume` continues an unfinished run from
+  its last finished step and refuses when the task, the pictures, the rules, the code or
+  the AI model differ.
+- score: `score.json` in the run folder.
+
+## Credits
+
+Part shapes come from the [LDraw](https://www.ldraw.org/) parts library.
+
+LEGO® is a trademark of the LEGO Group, which does not sponsor, authorize or endorse this project.
