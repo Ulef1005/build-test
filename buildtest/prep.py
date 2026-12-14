@@ -20,6 +20,8 @@ from buildtest import render
 
 PICTURE_SIZE = (800, 600)
 TILE_PIXELS = 128
+# Drawn larger, then reduced, so the one-pixel edge lines of many studs do not cover the brick's colour.
+TILE_OVERSAMPLE = 2
 VISIBILITY_MIN_PIXELS = 100
 # Minimum per-channel RGB difference (0..255) for a pixel to count as visible.
 VISIBILITY_PIXEL_THRESHOLD = 16
@@ -286,7 +288,7 @@ def _write_pictures(
     steps_dir = os.path.join(out_dir, "steps")
     os.makedirs(steps_dir, exist_ok=True)
     tile_view = render.View(az=view.az, el=view.el)
-    tile_size = (TILE_PIXELS, TILE_PIXELS)
+    tile_size = (TILE_PIXELS * TILE_OVERSAMPLE, TILE_PIXELS * TILE_OVERSAMPLE)
     step_builds: list[Image.Image] = []
     for number, step in enumerate(placed_steps, start=1):
         build = renderer.render_image(render.step_ldr_text(placed_steps, number), view, PICTURE_SIZE)
@@ -294,7 +296,7 @@ def _write_pictures(
         tiles = []
         for part, colour, count in render.new_parts(step):
             text = render.single_brick_ldr_text(part, colour)
-            tiles.append((renderer.render_image(text, tile_view, tile_size), count))
+            tiles.append((renderer.render_image(text, tile_view, tile_size), count, _part_id(part)))
         picture = render.compose_step_picture(build, tiles, tile_size=TILE_PIXELS)
         picture.save(os.path.join(steps_dir, f"{number:03d}.png"))
     return step_builds
