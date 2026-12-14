@@ -11,7 +11,9 @@ The test shows how well an AI model can
 - notice and fix its own mistakes,
 - stay accurate over many steps that build on each other.
 
-**Status:** early version. It runs one build from start to finish offline. No AI model has been tested yet.
+**First results:** [ulef1005.github.io/build-test](https://ulef1005.github.io/build-test/)
+
+**Status:** early version. Three AI models have built the first test build, a house of 106 bricks, once or twice each. That is too little for a ranking.
 
 ## How it works
 
@@ -32,7 +34,7 @@ A fake player that knows the solution must score 100 percent. One that puts the 
 
 - The original 3D files can be downloaded by anyone, so an AI model may have seen them in training.
 - The physics check finds overlaps only between plain bricks, plates and tiles.
-- The test builds are not part of this repo.
+- The files of the test builds are not part of this repo. `docs/` holds the results page with pictures of them; these and the house design are not covered by the MIT licence.
 
 ## Setup
 
@@ -95,6 +97,8 @@ Tests (tests that need Chrome, the library or private models skip when they are 
 
 ## Credits
 
-Part shapes come from the [LDraw](https://www.ldraw.org/) parts library.
+Part shapes come from the [LDraw](https://www.ldraw.org/) parts library (CC BY 4.0).
+
+The house is by T, published on [Back of the Box Builds](https://www.backoftheboxbuilds.com/550-2-back-b/) and used with the site's permission. The results page uses IBM Plex (SIL Open Font License, `docs/fonts/OFL-IBMPlex.txt`) and the look of [Brick Work](https://brick-work.app/).
 
 LEGO® is a trademark of the LEGO Group, which does not sponsor, authorize or endorse this project.
