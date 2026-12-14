@@ -396,3 +396,239 @@ def test_score_json_written_atomically(tmp_path, monkeypatch):
     score.score_build(model_dir, run_dir)
     assert json.loads(score_file.read_text(encoding="utf-8"))["of"] == 5
     assert not [p for p in run_dir.iterdir() if p.name.startswith(".score.")]
+
+
+def test_steps_before_first_mistake_later_steps_shifted(tmp_path):
+    o5, m5 = ldraw.place("3005.dat", x=0, y=8, z=0)
+    truth = _truth_bricks() + [score.Brick("3005.dat", 4, o5, m5, 4)]
+    shift = np.array([20.0, 0.0, 0.0])
+    shifted = [
+        score.Brick(b.part, b.colour, b.origin + shift, b.matrix, b.step) if b.step >= 3 else b
+        for b in truth
+    ]
+    model_dir = tmp_path / "model"
+    run_dir = tmp_path / "run"
+    model_dir.mkdir()
+    run_dir.mkdir()
+    _write_ldr(model_dir / "truth.ldr", truth)
+    _write_ldr(run_dir / "build.ldr", shifted)
+    result = score.score_build(model_dir, run_dir)
+    assert result["steps_before_first_mistake"] == 2
+
+
+def test_corrections_later_steps_shifted(tmp_path):
+    truth = [b for b in _truth_bricks() if b.step <= 2]
+    for idx in range(5):
+        o, m = ldraw.place("3005.dat", x=idx, y=7, z=0)
+        truth.append(score.Brick("3005.dat", 2, o, m, 3))
+    shift = np.array([100.0, 0.0, 0.0])
+    built = [
+        score.Brick(b.part, b.colour, b.origin + shift, b.matrix, b.step) if b.step >= 3 else b
+        for b in truth
+    ]
+    model_dir = tmp_path / "model"
+    run_dir = tmp_path / "run"
+    model_dir.mkdir()
+    run_dir.mkdir()
+    _write_ldr(model_dir / "truth.ldr", truth)
+    _write_ldr(run_dir / "build.ldr", built)
+    attempts = [
+        {
+            "step": 2,
+            "call": 1,
+            "placements": [
+                {"brick": "3005", "colour": 14, "x": 0, "y": 4, "z": 0, "yaw": 0},
+                {"brick": "3005", "colour": 14, "x": 3, "y": 4, "z": 0, "yaw": 0},
+            ],
+        },
+        {
+            "step": 2,
+            "call": 2,
+            "placements": [
+                {"brick": "3005", "colour": 14, "x": 0, "y": 4, "z": 0, "yaw": 0},
+                {"brick": "3005", "colour": 14, "x": 1, "y": 4, "z": 0, "yaw": 0},
+            ],
+        },
+    ]
+    (run_dir / "attempts.json").write_text(json.dumps(attempts), encoding="utf-8")
+    result = score.score_build(model_dir, run_dir)
+    assert result["corrections"] == {"tried": 1, "fixed": 1, "made_worse": 0, "no_change": 0}
+
+
+def test_joints(tmp_path):
+    for name in ("same", "moved", "split", "empty"):
+        (tmp_path / name).mkdir()
+    model_dir, run_dir = _setup_dirs(tmp_path / "same", _truth_bricks())
+    same_res = score.score_build(model_dir, run_dir)
+    assert same_res["joints"] == {"right": 6, "of": 6}
+
+    rot_mat = ldraw.Ry(90)
+    shift = np.array([40.0, 0.0, 20.0])
+    moved = [
+        score.Brick(b.part, b.colour, rot_mat @ b.origin + shift, rot_mat @ b.matrix, b.step)
+        for b in _truth_bricks()
+    ]
+    model_dir, run_dir = _setup_dirs(tmp_path / "moved", moved)
+    moved_res = score.score_build(model_dir, run_dir)
+    assert moved_res["joints"] == {"right": 6, "of": 6}
+
+    seam_shift = np.array([100.0, 0.0, 0.0])
+    split = [
+        score.Brick(b.part, b.colour, b.origin + seam_shift, b.matrix, b.step) if b.step >= 2 else b
+        for b in _truth_bricks()
+    ]
+    model_dir, run_dir = _setup_dirs(tmp_path / "split", split)
+    split_res = score.score_build(model_dir, run_dir)
+    assert split_res["joints"] == {"right": 4, "of": 6}
+
+    model_dir, run_dir = _setup_dirs(tmp_path / "empty", [])
+    empty_res = score.score_build(model_dir, run_dir)
+    assert empty_res["joints"] == {"right": 0, "of": 6}
+
+
+def test_upside_down_brick_is_not_right(tmp_path):
+    bricks = _truth_bricks()
+    b = bricks[1]
+    c = score.centre(b)
+    rot_mat = ldraw.Rx(180)
+    bricks[1] = score.Brick(b.part, b.colour, rot_mat @ (b.origin - c) + c, rot_mat @ b.matrix, b.step)
+    model_dir, run_dir = _setup_dirs(tmp_path, bricks)
+    result = score.score_build(model_dir, run_dir)
+    assert result["by_tolerance"]["4"]["right"] == 4
+    assert len(result["mistakes"]) == 1
+    assert result["mistakes"][0]["type"] == "wrong turn"
+
+
+def test_tile_without_studs_judged_as_before(tmp_path):
+    o0, m0 = ldraw.place("3069b.dat", x=0, y=0, z=0)
+    truth = [score.Brick("3069b.dat", 14, o0, m0, 1)]
+    c = score.centre(truth[0])
+    rot_mat = ldraw.Rx(180)
+    flipped = [score.Brick("3069b.dat", 14, rot_mat @ (o0 - c) + c, rot_mat @ m0, 1)]
+    model_dir = tmp_path / "model"
+    run_dir = tmp_path / "run"
+    model_dir.mkdir()
+    run_dir.mkdir()
+    _write_ldr(model_dir / "truth.ldr", truth)
+    _write_ldr(run_dir / "build.ldr", flipped)
+    result = score.score_build(model_dir, run_dir)
+    assert result["by_tolerance"]["4"]["right"] == 1
+    assert result["mistakes"] == []
+
+
+def test_sideways_brick_in_solution_and_build(tmp_path):
+    o0, m0 = ldraw.place("3001.dat", x=0, y=0, z=0, pitch=90)
+    truth = [score.Brick("3001.dat", 1, o0, m0, 1)]
+    model_dir = tmp_path / "model"
+    run_dir = tmp_path / "run"
+    model_dir.mkdir()
+    run_dir.mkdir()
+    _write_ldr(model_dir / "truth.ldr", truth)
+    _write_ldr(run_dir / "build.ldr", truth)
+    result = score.score_build(model_dir, run_dir)
+    assert result["by_tolerance"]["4"]["right"] == 1
+    assert result["mistakes"] == []
+
+
+def test_summary_json_states_and_cli(tmp_path):
+    for name in ("missing", "done", "unfinished", "resumed"):
+        (tmp_path / name).mkdir()
+    model_dir, run_dir = _setup_dirs(tmp_path / "missing", _truth_bricks())
+    proc = subprocess.run(
+        [sys.executable, "-m", "buildtest.score", str(model_dir), str(run_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    missing_res = json.loads((run_dir / "score.json").read_text(encoding="utf-8"))
+    assert missing_res["stop_reason"] is None
+    assert missing_res["steps_done"] is None
+    assert missing_res["resumes"] is None
+    assert missing_res["finished"] is None
+    assert "joints: right 6 of 6" in proc.stdout
+    assert "UNFINISHED" not in proc.stdout
+    assert "resumed" not in proc.stdout
+
+    model_dir, run_dir = _setup_dirs(tmp_path / "done", _truth_bricks())
+    (run_dir / "summary.json").write_text(
+        json.dumps({"stop_reason": "done", "steps_done": 3, "resumes": 0}),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [sys.executable, "-m", "buildtest.score", str(model_dir), str(run_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    done_res = json.loads((run_dir / "score.json").read_text(encoding="utf-8"))
+    assert done_res["finished"] is True
+    assert done_res["stop_reason"] == "done"
+    assert done_res["steps_done"] == 3
+    assert done_res["resumes"] == 0
+    assert "UNFINISHED" not in proc.stdout
+    assert "resumed" not in proc.stdout
+
+    model_dir, run_dir = _setup_dirs(tmp_path / "unfinished", _truth_bricks())
+    (run_dir / "summary.json").write_text(
+        json.dumps({"stop_reason": "max_steps", "steps_done": 2, "resumes": 0}),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [sys.executable, "-m", "buildtest.score", str(model_dir), str(run_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    unfinished_res = json.loads((run_dir / "score.json").read_text(encoding="utf-8"))
+    assert unfinished_res["finished"] is False
+    assert "UNFINISHED: stopped after 2 steps (max_steps)" in proc.stdout
+    assert "resumed" not in proc.stdout
+
+    model_dir, run_dir = _setup_dirs(tmp_path / "resumed", _truth_bricks())
+    (run_dir / "summary.json").write_text(
+        json.dumps({"stop_reason": "done", "steps_done": 3, "resumes": 2}),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [sys.executable, "-m", "buildtest.score", str(model_dir), str(run_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    resumed_res = json.loads((run_dir / "score.json").read_text(encoding="utf-8"))
+    assert resumed_res["resumes"] == 2
+    assert resumed_res["finished"] is True
+    assert "resumed 2 time(s)" in proc.stdout
+
+
+@pytest.mark.parametrize(
+    "raw_text",
+    [
+        "",
+        "{not json",
+        "[]",
+        json.dumps({"stop_reason": "done"}),
+        json.dumps({"stop_reason": "", "steps_done": 1, "resumes": 0}),
+        json.dumps({"stop_reason": "done", "steps_done": True, "resumes": 0}),
+        json.dumps({"stop_reason": "done", "steps_done": 1, "resumes": -1}),
+    ],
+)
+def test_bad_summary_json_raises_and_exits_2(tmp_path, raw_text):
+    model_dir, run_dir = _setup_dirs(tmp_path, _truth_bricks())
+    (run_dir / "summary.json").write_text(raw_text, encoding="utf-8")
+    with pytest.raises(ValueError, match="summary.json"):
+        score.score_build(model_dir, run_dir)
+    proc = subprocess.run(
+        [sys.executable, "-m", "buildtest.score", str(model_dir), str(run_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 2
+    assert proc.stderr.startswith("error: ")
+    assert "summary.json" in proc.stderr
+    assert len(proc.stderr.strip().splitlines()) == 1

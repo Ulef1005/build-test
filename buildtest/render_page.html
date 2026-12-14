@@ -15,11 +15,46 @@ function post(path, body) {
   return fetch(path, {method: 'POST', body: body});
 }
 
-async function draw(loader, renderer, job) {
+async function makeLoader() {
+  const loader = new LDrawLoader();
+  const parseCache = loader.partsCache && loader.partsCache.parseCache;
+  if (!parseCache || typeof parseCache.fetchData !== 'function') {
+    throw new Error('LDrawLoader has no partsCache.parseCache.fetchData method');
+  }
+  const missing = [];
+  const origFetchData = parseCache.fetchData.bind(parseCache);
+  parseCache.fetchData = async function(fileName) {
+    try {
+      return await origFetchData(fileName);
+    } catch (err) {
+      missing.push(fileName);
+      throw err;
+    }
+  };
+  loader.setConditionalLineMaterial(LDrawConditionalLineMaterial);
+  loader.smoothNormals = true;
+  loader.setPartsLibraryPath('/ldraw/');
+  await loader.preloadMaterials('/ldraw/LDConfig.ldr');
+  return {loader, missing};
+}
+
+async function draw(loaderState, renderer, job) {
   const w = job.w;
   const h = job.h;
   renderer.setSize(w, h);
-  const model = await loader.loadAsync('/ldr/' + job.id);
+  loaderState.missing.length = 0;
+  let model;
+  try {
+    model = await loaderState.loader.loadAsync('/ldr/' + job.id);
+  } catch (err) {
+    if (loaderState.missing.length > 0) {
+      throw new Error('missing LDraw sub-files: ' + [...new Set(loaderState.missing)].join(', '));
+    }
+    throw err;
+  }
+  if (loaderState.missing.length > 0) {
+    throw new Error('missing LDraw sub-files: ' + [...new Set(loaderState.missing)].join(', '));
+  }
   model.rotation.x = Math.PI;
   model.updateMatrixWorld(true);
   const scene = new T.Scene();
@@ -74,11 +109,7 @@ async function draw(loader, renderer, job) {
 }
 
 async function main() {
-  const loader = new LDrawLoader();
-  loader.setConditionalLineMaterial(LDrawConditionalLineMaterial);
-  loader.smoothNormals = true;
-  loader.setPartsLibraryPath('/ldraw/');
-  await loader.preloadMaterials('/ldraw/LDConfig.ldr');
+  let loaderState = await makeLoader();
   const renderer = new T.WebGLRenderer({antialias: true, preserveDrawingBuffer: true});
   renderer.setPixelRatio(1);
   renderer.setClearColor(0xd5ebfa);
@@ -90,8 +121,12 @@ async function main() {
     }
     const job = await response.json();
     try {
-      await draw(loader, renderer, job);
+      if (!loaderState) {
+        loaderState = await makeLoader();
+      }
+      await draw(loaderState, renderer, job);
     } catch (err) {
+      loaderState = null;
       await post('/fail/' + job.id, String((err && err.stack) || err));
     }
   }

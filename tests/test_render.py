@@ -3,7 +3,9 @@
 import io
 import os
 import pathlib
+import socket
 import threading
+import urllib.parse
 
 import numpy as np
 import pytest
@@ -260,3 +262,133 @@ def test_thread_start_failure_closes_socket_without_shutdown(tmp_path, monkeypat
         with pytest.raises(render.RenderError, match="server thread"):
             renderer.render("0 empty\n", tmp_path / "out.png", render.View(), (32, 32))
     assert calls == ["server_close"]
+
+
+def test_server_queue_size_at_least_128(tmp_path, monkeypatch):
+    chrome = tmp_path / "fake-chrome"
+    chrome.write_text("", encoding="utf-8")
+    three_dir = tmp_path / "three"
+    (three_dir / "build").mkdir(parents=True)
+    (three_dir / "build" / "three.module.js").write_text("", encoding="utf-8")
+    ldraw_dir = tmp_path / "ldraw"
+    ldraw_dir.mkdir()
+
+    monkeypatch.setenv("LDRAW_DIR", str(ldraw_dir))
+    monkeypatch.setattr(render, "three_dir", lambda: three_dir)
+
+    class _DummyProcess:
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(render.subprocess, "Popen", lambda *args, **kwargs: _DummyProcess())
+
+    with render.Renderer(chrome=str(chrome), cache=tmp_path / "cache") as renderer:
+        renderer._start()
+        assert renderer._server is not None
+        assert renderer._server.request_queue_size >= 128
+        assert renderer._server.daemon_threads is True
+
+
+@requires_chrome
+def test_dropped_subfile_fails_without_caching_and_next_render_matches_fresh(tmp_path, monkeypatch):
+    real_make_handler = render._make_handler
+    drop_fault: dict[str, object] = {"active": True, "dropped": None}
+
+    def faulty_make_handler(state):
+        base_handler = real_make_handler(state)
+
+        class FaultyHandler(base_handler):
+            def do_GET(self):
+                req_path = urllib.parse.urlsplit(self.path).path
+                if drop_fault["active"] and req_path.startswith("/ldraw/"):
+                    rel = urllib.parse.unquote(req_path[len("/ldraw/"):])
+                    root = state.library.resolve()
+                    target = (root / rel).resolve()
+                    if (
+                        target.is_relative_to(root)
+                        and target.is_file()
+                        and target.name.lower() not in ("ldconfig.ldr", "3001.dat")
+                    ):
+                        if drop_fault["dropped"] is None:
+                            drop_fault["dropped"] = target.name.lower()
+                        if target.name.lower() == drop_fault["dropped"]:
+                            self.close_connection = True
+                            try:
+                                self.connection.shutdown(socket.SHUT_RDWR)
+                            except OSError:
+                                pass
+                            self.connection.close()
+                            return
+                super().do_GET()
+
+        return FaultyHandler
+
+    monkeypatch.setattr(render, "_make_handler", faulty_make_handler)
+
+    cache1 = tmp_path / "cache1"
+    cache2 = tmp_path / "cache2"
+    text = render.single_brick_ldr_text("3001.dat", 4)
+    view = render.View()
+    size = (96, 96)
+    fail_out = tmp_path / "fail.png"
+    reused_out = tmp_path / "reused.png"
+    fresh_out = tmp_path / "fresh.png"
+
+    with render.Renderer(cache=cache1) as renderer:
+        with pytest.raises(render.RenderError) as exc_info:
+            renderer.render(text, fail_out, view, size)
+        assert isinstance(drop_fault["dropped"], str)
+        assert drop_fault["dropped"] in str(exc_info.value).lower()
+        assert not fail_out.exists()
+        assert not cache1.exists() or list(cache1.iterdir()) == []
+
+        drop_fault["active"] = False
+        renderer.render(text, reused_out, view, size)
+
+    with render.Renderer(cache=cache2) as fresh_renderer:
+        fresh_renderer.render(text, fresh_out, view, size)
+
+    assert reused_out.read_bytes() == fresh_out.read_bytes()
+
+
+@requires_chrome
+def test_missing_subfile_raises_render_error(tmp_path, monkeypatch):
+    real_make_handler = render._make_handler
+    part_body = (
+        b"0 Part with missing subfile\n"
+        b"0 Name: missing_sub_part.dat\n"
+        b"0 !LDRAW_ORG Part\n"
+        b"1 16 0 0 0 1 0 0 0 1 0 0 0 1 no_such_subfile_xyz.dat\n"
+    )
+
+    def custom_make_handler(state):
+        base_handler = real_make_handler(state)
+
+        class CustomHandler(base_handler):
+            def do_GET(self):
+                req_path = urllib.parse.urlsplit(self.path).path
+                if req_path == "/ldraw/parts/missing_sub_part.dat":
+                    self._send(200, part_body, "text/plain; charset=utf-8")
+                    return
+                super().do_GET()
+
+        return CustomHandler
+
+    monkeypatch.setattr(render, "_make_handler", custom_make_handler)
+    cache = tmp_path / "cache"
+    text = (
+        "0 missing subfile\n"
+        "1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n"
+        "1 4 80 0 0 1 0 0 0 1 0 0 0 1 missing_sub_part.dat\n"
+    )
+    with render.Renderer(cache=cache) as renderer:
+        with pytest.raises(render.RenderError) as exc_info:
+            renderer.render(text, tmp_path / "out.png", render.View(), (96, 96))
+    assert "no_such_subfile_xyz.dat" in str(exc_info.value).lower()
+    assert not cache.exists() or list(cache.iterdir()) == []
