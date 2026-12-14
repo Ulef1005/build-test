@@ -33,6 +33,10 @@ MAX_PLACE_CALLS = 3
 MAX_LOOK_CALLS = 10
 MAX_TURNS_PER_STEP = 12
 STEP_ENDED_TEXT = "Step already ended; this call was not run."
+STEP_STAYS_OPEN_TEXT = (
+    "The placements in this reply were refused, so the step stays open; this call was not run. "
+    "Correct the placements, or call next_step alone to go on without them."
+)
 CUT_OFF_CALL_NOT_RUN_TEXT = "Reply cut off at token limit; this call was not run."
 MAX_BRICK_DATA_CHARS = 20000
 PICTURE_SIZE = render.DEFAULT_SIZE
@@ -896,7 +900,7 @@ def _load_resume_state(
                 log_resumes += 1
             if tool_name == "reply" and event.get("finish_reason") == "length":
                 log_replies_cut_off += 1
-            skipped = event.get("answer") in (STEP_ENDED_TEXT, CUT_OFF_CALL_NOT_RUN_TEXT)
+            skipped = event.get("answer") in (STEP_ENDED_TEXT, STEP_STAYS_OPEN_TEXT, CUT_OFF_CALL_NOT_RUN_TEXT)
             if tool_name in log_calls and not skipped:
                 log_calls[tool_name] += 1
             arguments = event.get("arguments", {})
@@ -1160,6 +1164,7 @@ def _run_step(
                 client.append_user_nudge(messages, nudge_text)
             continue
         turn_pictures: list[tuple[str, str]] = []
+        placements_refused = False
         for tc in reply.tool_calls:
             if isinstance(tc.arguments, dict):
                 args = tc.arguments
@@ -1174,6 +1179,7 @@ def _run_step(
                 continue
             if is_cut_off and _unreadable_arguments(tc.arguments):
                 answer_text = CUT_OFF_CALL_NOT_RUN_TEXT
+                placements_refused = placements_refused or tc.name == "place_bricks"
                 _append_log(log_path, {"step": step, "tool": tc.name, "arguments": args, "answer": answer_text})
                 client.append_tool_result(messages, tc, answer_text)
                 continue
@@ -1205,7 +1211,8 @@ def _run_step(
                         used_counts,
                         brick_index,
                     )
-                    if error is not None or placed_list is None or norm_list is None:
+                    placements_refused = error is not None or placed_list is None or norm_list is None
+                    if placements_refused:
                         answer_text = error or "invalid placements"
                     else:
                         current_placed = placed_list
@@ -1224,6 +1231,10 @@ def _run_step(
                             )
                         )
                         answer_text = f"Placed {len(current_placed)} brick(s) for step {step}.\n{problem_text}"
+                _append_log(log_path, {"step": step, "tool": tc.name, "arguments": args, "answer": answer_text})
+                client.append_tool_result(messages, tc, answer_text)
+            elif tc.name == "next_step" and placements_refused and place_calls < MAX_PLACE_CALLS:
+                answer_text = STEP_STAYS_OPEN_TEXT
                 _append_log(log_path, {"step": step, "tool": tc.name, "arguments": args, "answer": answer_text})
                 client.append_tool_result(messages, tc, answer_text)
             elif tc.name == "next_step":
