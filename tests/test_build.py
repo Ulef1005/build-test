@@ -765,6 +765,45 @@ def test_physics_feedback_splits_step_and_truncates_earlier(tmp_path: pathlib.Pa
     assert earlier_lines[-1] == "and 2 more"
 
 
+def _place_and_next(placements: list[dict[str, Any]], tag: str) -> build.ClientReply:
+    return build.ClientReply(
+        text="",
+        tool_calls=[
+            build.ToolCall("place_bricks", {"placements": placements}, f"p{tag}"),
+            build.ToolCall("next_step", {}, f"n{tag}"),
+        ],
+    )
+
+
+def test_next_step_after_refused_placements_keeps_step_open(tmp_path: pathlib.Path, monkeypatch) -> None:
+    monkeypatch.setenv("LDRAW_DIR", str(_make_ldraw_lib(tmp_path)))
+    model_dir = _make_model_dir(tmp_path)
+    good1 = [{"brick": "3001", "colour": 4, "x": 0, "z": 0, "y": 0, "yaw": 0}]
+    good2 = [{"brick": "3003", "colour": 1, "x": 1, "z": 0, "y": 3, "yaw": 0}]
+    client = ScriptedTurnClient(
+        [_place_and_next(good1 * 50, "a"), _place_and_next(good1, "b"), _place_and_next(good2, "c")]
+    )
+    result = build.run_build(model_dir, client, tmp_path / "runs", "mock", 1, renderer=FakeRenderer())
+    assert client.index == 3
+    assert result["calls"]["next_step"] == 2
+    run_dir = tmp_path / "runs" / model_dir.name / "mock" / "1"
+    events = [json.loads(line) for line in (run_dir / "log.jsonl").read_text().splitlines()]
+    answers = [event["answer"] for event in events if event["tool"] == "next_step"]
+    assert answers == [build.STEP_STAYS_OPEN_TEXT, "Step 1 finished.", "Step 2 finished."]
+    assert "3001" in (run_dir / "build.ldr").read_text()
+
+
+def test_refused_last_try_with_next_step_ends_step(tmp_path: pathlib.Path, monkeypatch) -> None:
+    monkeypatch.setenv("LDRAW_DIR", str(_make_ldraw_lib(tmp_path)))
+    model_dir = _make_model_dir(tmp_path)
+    bad = [{"brick": "3001", "colour": 4, "x": 0, "z": 0, "y": 0, "yaw": 0}] * 50
+    good2 = [{"brick": "3003", "colour": 1, "x": 1, "z": 0, "y": 3, "yaw": 0}]
+    client = ScriptedTurnClient([_place_and_next(bad, tag) for tag in "abc"] + [_place_and_next(good2, "d")])
+    result = build.run_build(model_dir, client, tmp_path / "runs", "mock", 1, renderer=FakeRenderer())
+    assert client.index == 4
+    assert result["calls"]["next_step"] == 2
+
+
 def test_calls_after_next_step_are_not_run(tmp_path: pathlib.Path, monkeypatch) -> None:
     lib_dir = _make_ldraw_lib(tmp_path)
     monkeypatch.setenv("LDRAW_DIR", str(lib_dir))

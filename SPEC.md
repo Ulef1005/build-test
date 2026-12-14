@@ -48,7 +48,7 @@ Tools:
 - `look_at_brick(brick)`: a rendered picture with x and z arrows, and its size.
 - `read_brick_data(brick)`: the part file's raw text, at most 20000 characters.
 - `place_bricks(placements)`: all bricks of this step. Calling it again replaces this step's placements. It returns a picture of the build (front and back) and the physical problems, never whether a brick is right. At most 3 calls per step (the first and 2 corrections).
-- `next_step()`: keeps what is placed and goes on.
+- `next_step()`: keeps what is placed and goes on. If the placements in the same reply were refused and a try is left, it is not run and the step stays open.
 
 Further rules:
 
