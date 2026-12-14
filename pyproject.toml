@@ -1,0 +1,18 @@
+[project]
+name = "buildtest"
+version = "0.1.0"
+description = "Can an AI model build a brick model from its instructions?"
+requires-python = ">=3.13"
+dependencies = ["numpy", "scipy", "pillow"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools]
+packages = ["buildtest"]
+
+[tool.setuptools.package-data]
+buildtest = ["render_page.html"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
