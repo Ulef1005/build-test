@@ -52,9 +52,14 @@ def load_ldr(path: str | os.PathLike[str]) -> list[Brick]:
     return bricks
 
 
+@functools.lru_cache(maxsize=None)
+def _canonical_cached(lib_dir: str, part: str) -> str:
+    return ldraw.moved_to(part)
+
+
 def canonical(part: str) -> str:
     """Return the canonical part name after following '~Moved to' redirects."""
-    return ldraw.moved_to(part)
+    return _canonical_cached(ldraw.library_dir(), part)
 
 
 def centre(brick: Brick) -> np.ndarray:
@@ -76,6 +81,32 @@ def _sampled_outline(part: str) -> np.ndarray:
     return pts[indices]
 
 
+@functools.lru_cache(maxsize=None)
+def _mean_stud_up(lib_dir: str, canon_part: str) -> np.ndarray | None:
+    studs = ldraw.studs(canon_part)
+    if not studs:
+        return None
+    mean_up = np.mean([up for _, up in studs], axis=0)
+    if float(np.linalg.norm(mean_up)) <= 0.5:
+        return None
+    return mean_up
+
+
+def _same_stud_direction(part_a: str, matrix_a: np.ndarray, part_b: str, matrix_b: np.ndarray) -> bool:
+    lib_dir = ldraw.library_dir()
+    mean_a = _mean_stud_up(lib_dir, _canonical_cached(lib_dir, part_a))
+    mean_b = _mean_stud_up(lib_dir, _canonical_cached(lib_dir, part_b))
+    if mean_a is None or mean_b is None:
+        return True
+    dir_a = matrix_a @ mean_a
+    dir_b = matrix_b @ mean_b
+    norm_a = float(np.linalg.norm(dir_a))
+    norm_b = float(np.linalg.norm(dir_b))
+    if norm_a <= 0.5 or norm_b <= 0.5:
+        return True
+    return float(np.dot(dir_a / norm_a, dir_b / norm_b)) > 0.9
+
+
 def _same_body(
     part_a: str,
     origin_a: np.ndarray,
@@ -85,6 +116,8 @@ def _same_body(
     matrix_b: np.ndarray,
     tolerance: float,
 ) -> bool:
+    if not _same_stud_direction(part_a, matrix_a, part_b, matrix_b):
+        return False
     full_a = ldraw.outline_points(part_a)
     full_b = ldraw.outline_points(part_b)
     if len(full_a) == 0 or len(full_b) == 0:
@@ -312,12 +345,16 @@ def _classify_mistakes(
     return mistakes
 
 
-def _steps_before_first_mistake(truth_bricks: list[Brick], mistakes: list[dict]) -> int:
+def _steps_before_first_mistake(truth_bricks: list[Brick], run_bricks: list[Brick]) -> int:
     max_step = max((brick.step for brick in truth_bricks), default=0)
-    bad_steps = {item["step"] for item in mistakes}
     completed = 0
     for step in range(1, max_step + 1):
-        if step in bad_steps:
+        sub_truth = [brick for brick in truth_bricks if brick.step <= step]
+        sub_run = [brick for brick in run_bricks if brick.step <= step]
+        if len(sub_run) != len(sub_truth):
+            break
+        result = score_run(sub_truth, sub_run, tolerance=4.0)
+        if result["right"] != len(sub_truth):
             break
         completed = step
     return completed
@@ -347,22 +384,22 @@ def _placement_to_bricks(placements: list[dict], step: int) -> tuple[list[Brick]
 
 
 def _attempt_errors(
-    step_truth: list[Brick],
+    truth_up_to_step: list[Brick],
+    prior_run: list[Brick],
     placements: list[dict],
     step: int,
-    transform: tuple[int, np.ndarray],
 ) -> int:
     attempt_bricks, invalid_count = _placement_to_bricks(placements, step)
-    result = score_run(step_truth, attempt_bricks, tolerance=4.0, transform=transform)
+    build_up_to_step = prior_run + attempt_bricks
+    result = score_run(truth_up_to_step, build_up_to_step, tolerance=4.0)
     right_count = result["right"]
-    return (len(step_truth) - right_count) + (len(attempt_bricks) - right_count) + invalid_count
+    return (len(truth_up_to_step) - right_count) + (len(build_up_to_step) - right_count) + invalid_count
 
 
 def _score_corrections(
     truth_bricks: list[Brick],
-    built_steps: set[int],
+    run_bricks: list[Brick],
     attempts_path: str,
-    transform: tuple[int, np.ndarray],
 ) -> dict[str, int]:
     counts = {"tried": 0, "fixed": 0, "made_worse": 0, "no_change": 0}
     if not os.path.isfile(attempts_path):
@@ -374,6 +411,7 @@ def _score_corrections(
     raw_attempts = json.loads(text)
     if not isinstance(raw_attempts, list):
         raise ValueError(f"{attempts_path}: expected a JSON array")
+    built_steps = {brick.step for brick in run_bricks}
     by_step: dict[int, list[dict]] = collections.defaultdict(list)
     for entry in raw_attempts:
         if not isinstance(entry, dict):
@@ -393,9 +431,10 @@ def _score_corrections(
         if len(entries) < 2:
             continue
         entries.sort(key=lambda item: item["call"])
-        step_truth = [brick for brick in truth_bricks if brick.step == step_num]
-        first_errors = _attempt_errors(step_truth, entries[0]["placements"], step_num, transform)
-        last_errors = _attempt_errors(step_truth, entries[-1]["placements"], step_num, transform)
+        truth_up_to_step = [brick for brick in truth_bricks if brick.step <= step_num]
+        prior_run = [brick for brick in run_bricks if brick.step < step_num]
+        first_errors = _attempt_errors(truth_up_to_step, prior_run, entries[0]["placements"], step_num)
+        last_errors = _attempt_errors(truth_up_to_step, prior_run, entries[-1]["placements"], step_num)
         counts["tried"] += 1
         if last_errors < first_errors:
             counts["fixed"] += 1
@@ -404,6 +443,190 @@ def _score_corrections(
         else:
             counts["no_change"] += 1
     return counts
+
+
+def _world_box(brick: Brick) -> tuple[np.ndarray, np.ndarray] | None:
+    pts = ldraw.outline_points(brick.part)
+    if len(pts) == 0:
+        return None
+    world = brick.origin + pts @ brick.matrix.T
+    return world.min(axis=0), world.max(axis=0)
+
+
+def _boxes_touch(box_a: tuple[np.ndarray, np.ndarray], box_b: tuple[np.ndarray, np.ndarray]) -> bool:
+    overlap = np.minimum(box_a[1], box_b[1]) - np.maximum(box_a[0], box_b[0])
+    return bool((overlap >= -1.0 - 1e-9).all() and int((overlap > 2.0).sum()) >= 2)
+
+
+def _touching_pairs(boxes: list[tuple[np.ndarray, np.ndarray] | None]) -> list[tuple[int, int]]:
+    pairs: list[tuple[int, int]] = []
+    count = len(boxes)
+    for i in range(count):
+        box_i = boxes[i]
+        if box_i is None:
+            continue
+        for j in range(i + 1, count):
+            box_j = boxes[j]
+            if box_j is None:
+                continue
+            if _boxes_touch(box_i, box_j):
+                pairs.append((i, j))
+    return pairs
+
+
+def _matrix_key(matrix: np.ndarray) -> tuple[float, ...]:
+    rounded = np.round(matrix, 3) + 0.0
+    return tuple(float(val) for val in rounded.ravel())
+
+
+def _max_bipartite_match(adj: list[list[int]]) -> int:
+    match_right: dict[int, int] = {}
+
+    def _augment(left: int, seen: set[int]) -> bool:
+        for right in adj[left]:
+            if right in seen:
+                continue
+            seen.add(right)
+            if right not in match_right or _augment(match_right[right], seen):
+                match_right[right] = left
+                return True
+        return False
+
+    for left in range(len(adj)):
+        if adj[left]:
+            _augment(left, set())
+    return len(match_right)
+
+
+def _score_joints(
+    truth_bricks: list[Brick],
+    run_bricks: list[Brick],
+    truth_centres: list[np.ndarray],
+    run_centres: list[np.ndarray],
+    truth_canon: list[str],
+    run_canon: list[str],
+) -> dict[str, int]:
+    truth_boxes = [_world_box(brick) for brick in truth_bricks]
+    truth_pairs = _touching_pairs(truth_boxes)
+    if not truth_pairs or not run_bricks:
+        return {"right": 0, "of": len(truth_pairs)}
+    run_boxes = [_world_box(brick) for brick in run_bricks]
+    run_pairs = _touching_pairs(run_boxes)
+    if not run_pairs:
+        return {"right": 0, "of": len(truth_pairs)}
+
+    by_sig: dict[tuple[tuple[str, int], tuple[str, int]], list[int]] = collections.defaultdict(list)
+    for rp_idx, (a, b) in enumerate(run_pairs):
+        sig_a = (run_canon[a], run_bricks[a].colour)
+        sig_b = (run_canon[b], run_bricks[b].colour)
+        key = (sig_a, sig_b) if sig_a <= sig_b else (sig_b, sig_a)
+        by_sig[key].append(rp_idx)
+
+    body_cache: dict[tuple[str, tuple[float, ...], str, tuple[float, ...]], bool] = {}
+
+    def _same_centred(run_idx: int, truth_idx: int, rot_mat: np.ndarray) -> bool:
+        run_brick = run_bricks[run_idx]
+        truth_brick = truth_bricks[truth_idx]
+        rot_matrix = rot_mat @ run_brick.matrix
+        cache_key = (
+            run_brick.part,
+            _matrix_key(rot_matrix),
+            truth_brick.part,
+            _matrix_key(truth_brick.matrix),
+        )
+        cached = body_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        ok = _same_body(
+            run_brick.part,
+            rot_mat @ (run_brick.origin - run_centres[run_idx]),
+            rot_matrix,
+            truth_brick.part,
+            truth_brick.origin - truth_centres[truth_idx],
+            truth_brick.matrix,
+            4.0,
+        )
+        body_cache[cache_key] = ok
+        return ok
+
+    best_right = 0
+    for angle in QUARTER_TURNS:
+        rot_mat = ldraw.Ry(angle)
+        adj: list[list[int]] = [[] for _ in truth_pairs]
+        for tp_idx, (i, j) in enumerate(truth_pairs):
+            sig_i = (truth_canon[i], truth_bricks[i].colour)
+            sig_j = (truth_canon[j], truth_bricks[j].colour)
+            key = (sig_i, sig_j) if sig_i <= sig_j else (sig_j, sig_i)
+            candidates = by_sig.get(key)
+            if not candidates:
+                continue
+            truth_vec = truth_centres[j] - truth_centres[i]
+            for rp_idx in candidates:
+                a, b = run_pairs[rp_idx]
+                build_vec = rot_mat @ (run_centres[b] - run_centres[a])
+                matched = False
+                if (
+                    run_canon[a] == truth_canon[i]
+                    and run_bricks[a].colour == truth_bricks[i].colour
+                    and run_canon[b] == truth_canon[j]
+                    and run_bricks[b].colour == truth_bricks[j].colour
+                    and bool((np.abs(build_vec - truth_vec) <= 4.0 + 1e-9).all())
+                    and _same_centred(a, i, rot_mat)
+                    and _same_centred(b, j, rot_mat)
+                ):
+                    matched = True
+                elif (
+                    run_canon[b] == truth_canon[i]
+                    and run_bricks[b].colour == truth_bricks[i].colour
+                    and run_canon[a] == truth_canon[j]
+                    and run_bricks[a].colour == truth_bricks[j].colour
+                    and bool((np.abs(-build_vec - truth_vec) <= 4.0 + 1e-9).all())
+                    and _same_centred(b, i, rot_mat)
+                    and _same_centred(a, j, rot_mat)
+                ):
+                    matched = True
+                if matched:
+                    adj[tp_idx].append(rp_idx)
+        best_right = max(best_right, _max_bipartite_match(adj))
+    return {"right": best_right, "of": len(truth_pairs)}
+
+
+def _read_run_summary(summary_path: str) -> dict[str, str | int | bool | None]:
+    if not os.path.isfile(summary_path):
+        return {
+            "stop_reason": None,
+            "steps_done": None,
+            "resumes": None,
+            "finished": None,
+        }
+    try:
+        with open(summary_path, encoding="utf-8") as handle:
+            text = handle.read().strip()
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{summary_path}: not UTF-8 text: {exc}") from exc
+    if not text:
+        raise ValueError(f"{summary_path}: expected a JSON object")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{summary_path}: invalid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{summary_path}: expected a JSON object")
+    stop_reason = data.get("stop_reason")
+    steps_done = data.get("steps_done")
+    resumes = data.get("resumes")
+    if not isinstance(stop_reason, str) or not stop_reason:
+        raise ValueError(f"{summary_path}: 'stop_reason' must be a non-empty string")
+    if isinstance(steps_done, bool) or not isinstance(steps_done, int) or steps_done < 0:
+        raise ValueError(f"{summary_path}: 'steps_done' must be a non-negative integer")
+    if isinstance(resumes, bool) or not isinstance(resumes, int) or resumes < 0:
+        raise ValueError(f"{summary_path}: 'resumes' must be a non-negative integer")
+    return {
+        "stop_reason": stop_reason,
+        "steps_done": steps_done,
+        "resumes": resumes,
+        "finished": stop_reason == "done",
+    }
 
 
 def score_build(model_dir: str | os.PathLike[str], run_dir: str | os.PathLike[str]) -> dict:
@@ -437,16 +660,25 @@ def score_build(model_dir: str | os.PathLike[str], run_dir: str | os.PathLike[st
             "of": res["of"],
         }
     mistakes = _classify_mistakes(truth_bricks, run_bricks, tol4_pairs, turn, shift)
-    built_steps = {brick.step for brick in run_bricks}
+    run_summary = _read_run_summary(os.path.join(run_dir, "summary.json"))
     summary = {
         "of": len(truth_bricks),
         "placed": len(run_bricks),
         "turn": int(turn),
         "shift": [round(float(val), 3) + 0.0 for val in shift],
         "by_tolerance": by_tolerance,
-        "steps_before_first_mistake": _steps_before_first_mistake(truth_bricks, mistakes),
+        "joints": _score_joints(
+            truth_bricks,
+            run_bricks,
+            truth_centres,
+            run_centres,
+            truth_canon,
+            run_canon,
+        ),
+        "steps_before_first_mistake": _steps_before_first_mistake(truth_bricks, run_bricks),
         "mistakes": mistakes,
-        "corrections": _score_corrections(truth_bricks, built_steps, attempts_path, (turn, shift)),
+        "corrections": _score_corrections(truth_bricks, run_bricks, attempts_path),
+        **run_summary,
     }
     out_path = os.path.join(run_dir, "score.json")
     tmp_path = ""
@@ -604,7 +836,12 @@ def _run_score(args: argparse.Namespace) -> int:
         key = str(int(tol))
         counts = summary["by_tolerance"][key]
         print(f"tolerance {key}: right {counts['right']} of {counts['of']}, right place {counts['right_place']}")
+    print(f"joints: right {summary['joints']['right']} of {summary['joints']['of']}")
     print(f"steps_before_first_mistake: {summary['steps_before_first_mistake']}")
+    if summary["finished"] is False:
+        print(f"UNFINISHED: stopped after {summary['steps_done']} steps ({summary['stop_reason']})")
+    if summary["resumes"] is not None and summary["resumes"] > 0:
+        print(f"resumed {summary['resumes']} time(s)")
     return 0
 
 

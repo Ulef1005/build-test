@@ -281,6 +281,13 @@ class _Result:
         self.error: str | None = None
 
 
+class _Server(http.server.ThreadingHTTPServer):
+    """Local HTTP server with a larger listen queue and daemon worker threads."""
+
+    request_queue_size = 128
+    daemon_threads = True
+
+
 class _State:
     def __init__(self, page: bytes, three: pathlib.Path, library: pathlib.Path) -> None:
         self.page = page
@@ -379,7 +386,7 @@ class Renderer:
         self._cache = pathlib.Path(cache) if cache else cache_dir()
         self._timeout = timeout
         self._state: _State | None = None
-        self._server: http.server.ThreadingHTTPServer | None = None
+        self._server: _Server | None = None
         self._thread: threading.Thread | None = None
         self._serving: bool = False
         self._process: subprocess.Popen | None = None
@@ -450,7 +457,7 @@ class Renderer:
         state = _State(page, three, library)
         self._state = state
         try:
-            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(state))
+            server = _Server(("127.0.0.1", 0), _make_handler(state))
         except OSError as exc:
             raise RenderError(f"cannot start the local picture server: {exc}") from exc
         self._server = server
@@ -514,7 +521,7 @@ class Renderer:
         finally:
             state.results.pop(job_id, None)
             state.texts.pop(job_id, None)
-        if result.error or result.png is None:
+        if result.error or not result.png:
             raise RenderError(f"Chrome could not draw the picture: {result.error}")
         return result.png
 
@@ -526,8 +533,12 @@ class Renderer:
         try:
             self._cache.mkdir(parents=True, exist_ok=True)
             partial = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
-            partial.write_bytes(png)
-            os.replace(partial, path)
+            try:
+                partial.write_bytes(png)
+                os.replace(partial, path)
+            except BaseException:
+                partial.unlink(missing_ok=True)
+                raise
         except OSError as exc:
             raise RenderError(f"cannot write the picture cache {self._cache}: {exc}") from exc
         return path
