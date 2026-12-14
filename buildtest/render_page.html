@@ -1,0 +1,101 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>body{margin:0}canvas{display:block}</style>
+<script type="importmap">{"imports":{"three":"/three/build/three.module.js","three/addons/":"/three/examples/jsm/"}}</script>
+<script type="module">
+import * as T from 'three';
+import {LDrawLoader} from 'three/addons/loaders/LDrawLoader.js';
+import {LDrawConditionalLineMaterial} from 'three/addons/materials/LDrawConditionalLineMaterial.js';
+
+// Job: {id, w, h, view: {az, el, scale, centre}}
+// az/el: where the viewer stands, in LDraw axes (x, -y up, z) turned to three axes (x, up, -z).
+// scale: LDU per pixel with centre {x, y, z} in LDraw units, or null to fit the model.
+
+function post(path, body) {
+  return fetch(path, {method: 'POST', body: body});
+}
+
+async function draw(loader, renderer, job) {
+  const w = job.w;
+  const h = job.h;
+  renderer.setSize(w, h);
+  const model = await loader.loadAsync('/ldr/' + job.id);
+  model.rotation.x = Math.PI;
+  model.updateMatrixWorld(true);
+  const scene = new T.Scene();
+  scene.add(model, new T.AmbientLight(0xffffff, 2.2));
+  const box = new T.Box3();
+  model.children.forEach(c => box.expandByObject(c));
+  const view = job.view;
+  const a = view.az * Math.PI / 180;
+  const e = view.el * Math.PI / 180;
+  const dir = new T.Vector3(Math.cos(e) * Math.cos(a), Math.sin(e), -Math.cos(e) * Math.sin(a));
+  const light = new T.DirectionalLight(0xffffff, 1.6);
+  light.position.copy(dir).add(new T.Vector3(-0.5, 0.9, 0.2));
+  scene.add(light);
+  let centre;
+  if (view.centre) {
+    centre = new T.Vector3(view.centre[0], -view.centre[1], -view.centre[2]);
+  } else {
+    centre = box.getCenter(new T.Vector3());
+  }
+  const cam = new T.OrthographicCamera(-1, 1, 1, -1, -5000, 5000);
+  cam.position.copy(centre).addScaledVector(dir, 1000);
+  cam.up.set(0, 1, 0);
+  cam.lookAt(centre);
+  cam.updateMatrixWorld(true);
+  let halfW;
+  let halfH;
+  if (view.scale) {
+    halfW = view.scale * w / 2;
+    halfH = view.scale * h / 2;
+  } else {
+    let X = 0;
+    let Y = 0;
+    for (let i = 0; i < 8; i++) {
+      const v = new T.Vector3(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z);
+      v.applyMatrix4(cam.matrixWorldInverse);
+      X = Math.max(X, Math.abs(v.x));
+      Y = Math.max(Y, Math.abs(v.y));
+    }
+    const k = Math.max(X / w, Y / h) * 1.06;
+    halfW = k * w;
+    halfH = k * h;
+  }
+  cam.left = -halfW;
+  cam.right = halfW;
+  cam.top = halfH;
+  cam.bottom = -halfH;
+  cam.updateProjectionMatrix();
+  renderer.render(scene, cam);
+  const data = renderer.domElement.toDataURL('image/png');
+  scene.remove(model);
+  await post('/save/' + job.id, data);
+}
+
+async function main() {
+  const loader = new LDrawLoader();
+  loader.setConditionalLineMaterial(LDrawConditionalLineMaterial);
+  loader.smoothNormals = true;
+  loader.setPartsLibraryPath('/ldraw/');
+  await loader.preloadMaterials('/ldraw/LDConfig.ldr');
+  const renderer = new T.WebGLRenderer({antialias: true, preserveDrawingBuffer: true});
+  renderer.setPixelRatio(1);
+  renderer.setClearColor(0xd5ebfa);
+  document.body.append(renderer.domElement);
+  while (true) {
+    const response = await fetch('/job?' + Date.now());
+    if (response.status === 204) {
+      continue;
+    }
+    const job = await response.json();
+    try {
+      await draw(loader, renderer, job);
+    } catch (err) {
+      await post('/fail/' + job.id, String((err && err.stack) || err));
+    }
+  }
+}
+
+main().catch(err => post('/fail/page', String((err && err.stack) || err)));
+</script>
