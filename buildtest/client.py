@@ -33,6 +33,8 @@ class ClientReply:
     tool_calls: list[ToolCall]
     tokens_in: int = 0
     tokens_out: int = 0
+    tokens_cached: int = 0
+    tokens_cache_written: int = 0
     cost: float = 0.0
     raw_message: dict[str, Any] | None = None
     finish_reason: str | None = None
@@ -120,8 +122,10 @@ class MockClient(Client):
         return cls(data["steps"])
 
     def _step_index_from_messages(self, messages: list[dict[str, Any]]) -> int:
-        if messages:
-            content = messages[0].get("content")
+        for message in reversed(messages):
+            if message.get("role") != "user":
+                continue
+            content = message.get("content")
             if isinstance(content, list):
                 for part in content:
                     if isinstance(part, dict) and part.get("type") == "text":

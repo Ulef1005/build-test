@@ -71,7 +71,8 @@ RULES_TEXT = (
     "replaces this step's placements), and next_step when done. A step ends after 12 replies at the latest. "
     "Bricks you leave wrong stay in the build. "
     "'Physical problems: none' never means that the build is right: the check for overlaps covers only "
-    "plain bricks, plates and tiles."
+    "plain bricks, plates and tiles.\n"
+    "All steps are one conversation: you keep your earlier notes and pictures, and the rules are given only once."
 )
 
 TOOLS: list[dict[str, Any]] = [
@@ -464,7 +465,7 @@ def _format_placements_so_far(placements_so_far: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def _format_first_user_message(
+def _format_step_message(
     model_name: str,
     step: int,
     total_steps: int,
@@ -473,12 +474,14 @@ def _format_first_user_message(
     placements_so_far: list[dict[str, Any]],
     build_png_b64: str,
     step_png_b64: str,
+    with_rules: bool,
 ) -> dict[str, Any]:
     box_json = json.dumps(_box_remaining_list(task_bricks, used_counts), indent=2)
     placed_text = _format_placements_so_far(placements_so_far)
+    rules_part = f"Rules:\n{RULES_TEXT}\n\n" if with_rules else ""
     intro = (
         f"Model: {model_name}. Step {step} of {total_steps}.\n\n"
-        f"Rules:\n{RULES_TEXT}\n\n"
+        f"{rules_part}"
         f"Box of bricks left:\n{box_json}\n\n"
         f"Your placements so far:\n{placed_text}"
     )
@@ -528,7 +531,12 @@ def _reply_log_event(step: int, reply: ClientReply, seconds: float) -> dict[str,
         "finish_reason": reply.finish_reason,
         "message": _reply_raw_message(reply),
         "usage": reply.usage if reply.usage is not None else {},
-        "tokens": {"in": int(reply.tokens_in), "out": int(reply.tokens_out)},
+        "tokens": {
+            "in": int(reply.tokens_in),
+            "out": int(reply.tokens_out),
+            "cached": int(reply.tokens_cached),
+            "cache_written": int(reply.tokens_cache_written),
+        },
         "cost": float(reply.cost),
         "seconds": round(float(seconds), 4),
     }
@@ -687,6 +695,7 @@ def _make_run_info(
         "pictures_sha256": _pictures_sha256(model_dir, total_steps),
         "rules_sha256": _rules_sha256(),
         "llm": llm_name,
+        "memory": "whole run",
         "limits": {
             "turns": MAX_TURNS_PER_STEP,
             "looks": MAX_LOOK_CALLS,
@@ -717,6 +726,7 @@ def _verify_run_info(run_dir: pathlib.Path, current: dict[str, Any]) -> None:
         ("rules", "rules_sha256"),
         ("code version", "code_version"),
         ("--llm", "llm"),
+        ("memory", "memory"),
     )
     diffs = [label for label, key in checks if saved.get(key) != current.get(key)]
     if diffs:
@@ -728,6 +738,33 @@ def _read_json(path: pathlib.Path, label: str) -> Any:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise BuildError(f"cannot read {label}: {exc}") from exc
+
+
+def _load_conversation(run_dir: pathlib.Path, last_step: int) -> tuple[list[dict[str, Any]], list[int]]:
+    """Return the saved messages cut to the end of last_step, and the step ends up to last_step."""
+    if last_step == 0:
+        return [], []
+    path = run_dir / "conversation.json"
+    if not path.is_file():
+        raise BuildError(f"cannot resume {run_dir}: conversation.json is missing")
+    data = _read_json(path, f"conversation.json in {run_dir}")
+    damaged = f"cannot resume {run_dir}: conversation.json is damaged"
+    if not isinstance(data, dict):
+        raise BuildError(damaged)
+    step_ends = data.get("step_ends")
+    messages = data.get("messages")
+    if not isinstance(step_ends, list) or not isinstance(messages, list):
+        raise BuildError(damaged)
+    if not all(isinstance(message, dict) for message in messages):
+        raise BuildError(damaged)
+    if len(step_ends) < last_step:
+        raise BuildError(f"{damaged}: it has {len(step_ends)} step end(s), but {last_step} step(s) are done")
+    previous = 0
+    for end in step_ends:
+        if isinstance(end, bool) or not isinstance(end, int) or end <= previous or end > len(messages):
+            raise BuildError(damaged)
+        previous = end
+    return messages[: step_ends[last_step - 1]], step_ends[:last_step]
 
 
 def _count_build_ldr_steps(build_path: pathlib.Path) -> int:
@@ -860,6 +897,8 @@ def _load_resume_state(
     log_cost = 0.0
     log_tokens_in = 0
     log_tokens_out = 0
+    log_tokens_cached = 0
+    log_tokens_cache_written = 0
     log_seconds = 0.0
     log_replies_cut_off = 0
     log_resumes = 0
@@ -919,12 +958,14 @@ def _load_resume_state(
             tokens = event.get("tokens", {})
             if not isinstance(tokens, dict):
                 raise BuildError(f"invalid 'tokens' on line {line_no} of log.jsonl in {run_dir}")
-            for tkey in ("in", "out"):
+            for tkey in ("in", "out", "cached", "cache_written"):
                 tval = tokens.get(tkey, 0)
                 if isinstance(tval, bool) or not isinstance(tval, int):
                     raise BuildError(f"invalid 'tokens.{tkey}' on line {line_no} of log.jsonl in {run_dir}")
             log_tokens_in += tokens.get("in", 0)
             log_tokens_out += tokens.get("out", 0)
+            log_tokens_cached += tokens.get("cached", 0)
+            log_tokens_cache_written += tokens.get("cache_written", 0)
             ev_cost = event.get("cost", 0.0)
             if not _is_number(ev_cost):
                 raise BuildError(f"invalid 'cost' on line {line_no} of log.jsonl in {run_dir}")
@@ -956,6 +997,10 @@ def _load_resume_state(
         "cost": max(log_cost, _summary_float(prev_summary, "cost", 0.0, run_dir)),
         "tokens_in": max(log_tokens_in, _summary_int(prev_summary, "tokens_in", 0, run_dir)),
         "tokens_out": max(log_tokens_out, _summary_int(prev_summary, "tokens_out", 0, run_dir)),
+        "tokens_cached": max(log_tokens_cached, _summary_int(prev_summary, "tokens_cached", 0, run_dir)),
+        "tokens_cache_written": max(
+            log_tokens_cache_written, _summary_int(prev_summary, "tokens_cache_written", 0, run_dir)
+        ),
         "seconds": max(log_seconds, _summary_float(prev_summary, "seconds", 0.0, run_dir)),
         "replies_cut_off": max(log_replies_cut_off, _summary_int(prev_summary, "replies_cut_off", 0, run_dir)),
         "resumes": max(log_resumes, _summary_int(prev_summary, "resumes", 0, run_dir)),
@@ -982,6 +1027,8 @@ def _make_summary(
         "cost": round(float(totals["cost"]), 8),
         "tokens_in": int(totals["tokens_in"]),
         "tokens_out": int(totals["tokens_out"]),
+        "tokens_cached": int(totals["tokens_cached"]),
+        "tokens_cache_written": int(totals["tokens_cache_written"]),
         "seconds": round(float(totals["seconds"]), 4),
         "bricks_opened": max(len(bricks_opened), int(totals.get("min_bricks_opened", 0))),
         "replies_cut_off": int(totals.get("replies_cut_off", 0)),
@@ -1103,6 +1150,7 @@ def _run_step(
     model_name: str,
     step: int,
     total_steps: int,
+    messages: list[dict[str, Any]],
     task_bricks: list[dict[str, Any]],
     total_box: dict[tuple[str, int], int],
     used_counts: dict[tuple[str, int], int],
@@ -1120,8 +1168,8 @@ def _run_step(
 ) -> tuple[list[physics.Placed], list[dict[str, Any]], str | None]:
     build_png_b64 = base64.b64encode(renderer.picture_build(completed_placed_steps)).decode("ascii")
     step_png_b64 = _read_step_image_b64(model_dir, step)
-    messages: list[dict[str, Any]] = [
-        _format_first_user_message(
+    messages.append(
+        _format_step_message(
             model_name,
             step,
             total_steps,
@@ -1130,8 +1178,9 @@ def _run_step(
             completed_placements_by_step,
             build_png_b64,
             step_png_b64,
+            with_rules=not messages,
         )
-    ]
+    )
     turns = 0
     look_calls = 0
     place_calls = 0
@@ -1148,6 +1197,8 @@ def _run_step(
         totals["cost"] += float(reply.cost)
         totals["tokens_in"] += int(reply.tokens_in)
         totals["tokens_out"] += int(reply.tokens_out)
+        totals["tokens_cached"] += int(reply.tokens_cached)
+        totals["tokens_cache_written"] += int(reply.tokens_cache_written)
         totals["seconds"] += turn_dt
         is_cut_off = reply.finish_reason == "length"
         if is_cut_off:
@@ -1285,11 +1336,14 @@ def run_build(
     model_folder = model_path.resolve().name
     run_dir = pathlib.Path(out_root) / model_folder / llm_slug / str(run)
     run_info = _make_run_info(model_path, total_steps, llm_name, client, max_cost)
+    messages: list[dict[str, Any]] = []
+    step_ends: list[int] = []
     if resume:
         if not run_dir.is_dir():
             raise BuildError(f"no run to resume at {run_dir}")
         _verify_run_info(run_dir, run_info)
         state = _load_resume_state(run_dir, total_steps, total_box)
+        messages, step_ends = _load_conversation(run_dir, state["last_step"])
     else:
         if run_dir.exists():
             raise BuildError(f"run folder already exists: {run_dir} (pass --resume to continue)")
@@ -1308,6 +1362,8 @@ def run_build(
             "cost": 0.0,
             "tokens_in": 0,
             "tokens_out": 0,
+            "tokens_cached": 0,
+            "tokens_cache_written": 0,
             "seconds": 0.0,
             "replies_cut_off": 0,
             "resumes": 0,
@@ -1326,12 +1382,15 @@ def run_build(
         "cost": state["cost"],
         "tokens_in": state["tokens_in"],
         "tokens_out": state["tokens_out"],
+        "tokens_cached": state["tokens_cached"],
+        "tokens_cache_written": state["tokens_cache_written"],
         "seconds": state["seconds"],
         "replies_cut_off": state["replies_cut_off"],
         "resumes": state["resumes"] + 1 if resume else 0,
         "min_bricks_opened": state["min_bricks_opened"],
     }
 
+    conversation_path = run_dir / "conversation.json"
     build_path = run_dir / "build.ldr"
     attempts_path = run_dir / "attempts.json"
     summary_path = run_dir / "summary.json"
@@ -1378,6 +1437,7 @@ def run_build(
                 model_name,
                 step,
                 total_steps,
+                messages,
                 task_bricks,
                 total_box,
                 used_counts,
@@ -1403,6 +1463,9 @@ def run_build(
             completed_placements_by_step.append({"step": step, "placements": norm_list})
             steps_done = step
             saving = True
+            step_ends.append(len(messages))
+            conversation = {"step_ends": step_ends, "messages": messages}
+            _atomic_write_text(conversation_path, json.dumps(conversation) + "\n")
             _save_progress("in_progress" if step < total_steps else "done")
             saving = False
     except Exception:

@@ -86,6 +86,7 @@ Tests (tests that need Chrome, the library or private models skip when they are 
 
 - prep: `truth.ldr` (flat, with `0 STEP` lines), `task.json`, `steps/NNN.png`.
 - build: `RUNS/<model>/<llm>/<run>/` with `build.ldr` (saved after each step),
+  `conversation.json` (the whole conversation, the AI model keeps it from step to step),
   `log.jsonl` (every reply and tool call), `attempts.json`, `summary.json` and `run.json` (code version,
   hashes of task, pictures and rules, limits). `--resume` continues an unfinished run from
   its last finished step and refuses when the task, the pictures, the rules, the code or
