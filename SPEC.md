@@ -41,7 +41,7 @@ The prompt holds this text with exactly one worked example, built from bricks th
 
 `python -m buildtest.build DIR --llm mock:oracle|mock:random|openrouter:MODEL_ID --run 1 --out RUNS [--max-cost USD]`
 
-The whole run is one conversation. Bricks are built on bricks, so the model needs to remember how it read the earlier pictures; keeping its own reasoning, earlier answers and earlier pictures does that. Caching keeps the cost down: every request starts with the same messages as the one before (messages already sent are never changed), and the OpenRouter client sends one `session_id` per run, and `cache_control` for `anthropic/` models, so that the provider can reuse them.
+The whole run is one conversation. Bricks are built on bricks, so the model needs to remember how it read the earlier pictures; keeping its own reasoning, earlier answers and earlier pictures does that. Caching keeps the cost down: every request starts with the same messages as the one before (messages already sent are never changed), and the OpenRouter client sends one `session_id` per start of the program, and `cache_control` for `anthropic/` models, so that the provider can reuse them.
 
 The first step's user message holds: the rules with the worked example; the box of bricks, with how many of each are left; the LLM's own placements so far; a picture of its build so far with arrows for +x and +z; the instruction picture of the step. Each later step adds a user message with the same, but without the rules (they are given once). Every tool call is answered before the next user message, also when a step ends.
 

@@ -20,7 +20,7 @@ import pytest
 
 from buildtest import build
 from buildtest.client import BuildError, ClientReply
-from buildtest.openrouter import REQUEST_TIMEOUT_SECONDS, OpenRouterClient
+from buildtest.openrouter import REQUEST_TIMEOUT_SECONDS, OpenRouterClient, _parse_reply
 
 FAKE_KEY = "test-key-not-real"
 
@@ -901,3 +901,18 @@ def test_cutoff_null_arguments_openrouter_end_to_end(
     assert log_lines[1]["answer"] == build.CUT_OFF_CALL_NOT_RUN_TEXT
     assert log_lines[2]["tool"] == "next_step"
     assert log_lines[2]["answer"] == build.CUT_OFF_CALL_NOT_RUN_TEXT
+
+
+def test_odd_cache_counts_do_not_stop_a_run() -> None:
+    for odd in ("12", True, -1, 1.5, None):
+        data = {
+            "choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 5,
+                "completion_tokens": 1,
+                "cost": 0.1,
+                "prompt_tokens_details": {"cached_tokens": odd, "cache_write_tokens": odd},
+            },
+        }
+        reply = _parse_reply(data, require_cost=True)
+        assert (reply.tokens_in, reply.tokens_cached, reply.tokens_cache_written) == (5, 0, 0)

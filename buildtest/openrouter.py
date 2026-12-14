@@ -96,6 +96,11 @@ def _parse_int_usage(usage: dict[str, Any], key: str) -> int:
     return int(raw)
 
 
+def _count_or_zero(value: Any) -> int:
+    """Cache counts are only statistics, so an odd value must not stop a paid run."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
 def _parse_cost(usage: dict[str, Any], require_cost: bool) -> float:
     raw_cost = usage.get("cost")
     if raw_cost is None:
@@ -178,8 +183,8 @@ def _parse_reply(data: dict[str, Any], *, require_cost: bool = False, seconds: f
     details = usage.get("prompt_tokens_details")
     if not isinstance(details, dict):
         details = {}
-    tokens_cached = _parse_int_usage(details, "cached_tokens")
-    tokens_cache_written = _parse_int_usage(details, "cache_write_tokens")
+    tokens_cached = _count_or_zero(details.get("cached_tokens"))
+    tokens_cache_written = _count_or_zero(details.get("cache_write_tokens"))
     raw_model = data.get("model")
     model = str(raw_model) if raw_model is not None else None
     raw_provider = data.get("provider")
@@ -241,7 +246,7 @@ class OpenRouterClient(Client):
         self.timeout = timeout
         self.max_tokens = max_tokens
         self._sleep = sleep
-        # One id for the whole run, so that all calls reach the same provider and its cache.
+        # One id per start of the program, so that all calls reach the same provider and its cache.
         self._session_id = uuid.uuid4().hex
 
     def append_assistant_turn(self, messages: list[dict[str, Any]], reply: ClientReply) -> None:
