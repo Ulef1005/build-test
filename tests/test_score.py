@@ -632,3 +632,10 @@ def test_bad_summary_json_raises_and_exits_2(tmp_path, raw_text):
     assert proc.stderr.startswith("error: ")
     assert "summary.json" in proc.stderr
     assert len(proc.stderr.strip().splitlines()) == 1
+
+
+def test_summary_json_that_is_not_text_names_the_file(tmp_path):
+    model_dir, run_dir = _setup_dirs(tmp_path, _truth_bricks())
+    (run_dir / "summary.json").write_bytes(b"\xff\xfe{")
+    with pytest.raises(ValueError, match="summary.json"):
+        score.score_build(model_dir, run_dir)

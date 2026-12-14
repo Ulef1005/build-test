@@ -392,3 +392,32 @@ def test_missing_subfile_raises_render_error(tmp_path, monkeypatch):
             renderer.render(text, tmp_path / "out.png", render.View(), (96, 96))
     assert "no_such_subfile_xyz.dat" in str(exc_info.value).lower()
     assert not cache.exists() or list(cache.iterdir()) == []
+
+
+@requires_chrome
+def test_lost_colour_file_at_start_fails_one_picture_only(tmp_path, monkeypatch):
+    real_make_handler = render._make_handler
+    lose = {"active": True}
+
+    def faulty_make_handler(state):
+        base_handler = real_make_handler(state)
+
+        class FaultyHandler(base_handler):
+            def do_GET(self):
+                if lose["active"] and urllib.parse.urlsplit(self.path).path == "/ldraw/LDConfig.ldr":
+                    self._send(404)
+                    return
+                super().do_GET()
+
+        return FaultyHandler
+
+    monkeypatch.setattr(render, "_make_handler", faulty_make_handler)
+    text = render.single_brick_ldr_text("3001.dat", 4)
+    cache = tmp_path / "cache"
+    with render.Renderer(cache=cache) as renderer:
+        with pytest.raises(render.RenderError):
+            renderer.render(text, tmp_path / "lost.png", render.View(), (96, 96))
+        assert not cache.exists() or list(cache.iterdir()) == []
+        lose["active"] = False
+        renderer.render(text, tmp_path / "good.png", render.View(), (96, 96))
+    assert (tmp_path / "good.png").is_file()

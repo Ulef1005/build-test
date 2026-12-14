@@ -599,8 +599,11 @@ def _read_run_summary(summary_path: str) -> dict[str, str | int | bool | None]:
             "resumes": None,
             "finished": None,
         }
-    with open(summary_path, encoding="utf-8") as handle:
-        text = handle.read().strip()
+    try:
+        with open(summary_path, encoding="utf-8") as handle:
+            text = handle.read().strip()
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{summary_path}: not UTF-8 text: {exc}") from exc
     if not text:
         raise ValueError(f"{summary_path}: expected a JSON object")
     try:

@@ -109,7 +109,7 @@ async function draw(loaderState, renderer, job) {
 }
 
 async function main() {
-  let loaderState = await makeLoader();
+  let loaderState = null;
   const renderer = new T.WebGLRenderer({antialias: true, preserveDrawingBuffer: true});
   renderer.setPixelRatio(1);
   renderer.setClearColor(0xd5ebfa);
