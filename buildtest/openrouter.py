@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from typing import Any, Callable
 
 from buildtest.client import BuildError, Client, ClientReply, ToolCall
@@ -95,6 +96,11 @@ def _parse_int_usage(usage: dict[str, Any], key: str) -> int:
     return int(raw)
 
 
+def _count_or_zero(value: Any) -> int:
+    """Cache counts are only statistics, so an odd value must not stop a paid run."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
 def _parse_cost(usage: dict[str, Any], require_cost: bool) -> float:
     raw_cost = usage.get("cost")
     if raw_cost is None:
@@ -174,6 +180,11 @@ def _parse_reply(data: dict[str, Any], *, require_cost: bool = False, seconds: f
     tokens_in = _parse_int_usage(usage, "prompt_tokens")
     tokens_out = _parse_int_usage(usage, "completion_tokens")
     cost = _parse_cost(usage, require_cost)
+    details = usage.get("prompt_tokens_details")
+    if not isinstance(details, dict):
+        details = {}
+    tokens_cached = _count_or_zero(details.get("cached_tokens"))
+    tokens_cache_written = _count_or_zero(details.get("cache_write_tokens"))
     raw_model = data.get("model")
     model = str(raw_model) if raw_model is not None else None
     raw_provider = data.get("provider")
@@ -185,6 +196,8 @@ def _parse_reply(data: dict[str, Any], *, require_cost: bool = False, seconds: f
         tool_calls=tool_calls,
         tokens_in=tokens_in,
         tokens_out=tokens_out,
+        tokens_cached=tokens_cached,
+        tokens_cache_written=tokens_cache_written,
         cost=cost,
         raw_message=message,
         finish_reason=finish_reason,
@@ -233,6 +246,8 @@ class OpenRouterClient(Client):
         self.timeout = timeout
         self.max_tokens = max_tokens
         self._sleep = sleep
+        # One id per start of the program, so that all calls reach the same provider and its cache.
+        self._session_id = uuid.uuid4().hex
 
     def append_assistant_turn(self, messages: list[dict[str, Any]], reply: ClientReply) -> None:
         """Append the raw assistant message when present, otherwise fall back to base."""
@@ -261,7 +276,10 @@ class OpenRouterClient(Client):
             "tools": _format_tools(tools),
             "max_tokens": self.max_tokens,
             "usage": {"include": True},
+            "session_id": self._session_id,
         }
+        if self._model_id.startswith("anthropic/"):
+            payload["cache_control"] = {"type": "ephemeral"}
         body_bytes = json.dumps(payload).encode("utf-8")
         headers = {
             "Authorization": f"Bearer {self._api_key}",

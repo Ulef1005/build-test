@@ -20,7 +20,7 @@ import pytest
 
 from buildtest import build
 from buildtest.client import BuildError, ClientReply
-from buildtest.openrouter import REQUEST_TIMEOUT_SECONDS, OpenRouterClient
+from buildtest.openrouter import REQUEST_TIMEOUT_SECONDS, OpenRouterClient, _parse_reply
 
 FAKE_KEY = "test-key-not-real"
 
@@ -244,6 +244,51 @@ def test_request_shape_headers_and_image_messages(monkeypatch: pytest.MonkeyPatc
     assert req["body"]["tools"] == build.TOOLS
     assert req["body"]["max_tokens"] == 32000
     assert req["body"]["usage"] == {"include": True}
+
+
+def test_cache_control_for_anthropic_only_and_one_session_id_per_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", FAKE_KEY)
+    messages = [{"role": "user", "content": "hi"}]
+    responses = [(200, _ok_payload(text="ok"), {}) for _ in range(5)]
+    with _run_fake_server(responses) as server:
+        anthropic = OpenRouterClient("anthropic/claude-3.5-sonnet", base_url=server.base_url)
+        other = OpenRouterClient("openai/gpt-4o", base_url=server.base_url)
+        anthropic.next_turn(messages, build.TOOLS)
+        anthropic.next_turn(messages, build.TOOLS)
+        anthropic.next_turn(messages, build.TOOLS)
+        other.next_turn(messages, build.TOOLS)
+        other.next_turn(messages, build.TOOLS)
+
+    bodies = [req["body"] for req in server.requests]
+    assert [body.get("cache_control") for body in bodies[:3]] == [{"type": "ephemeral"}] * 3
+    assert all("cache_control" not in body for body in bodies[3:])
+    anthropic_ids = {body["session_id"] for body in bodies[:3]}
+    other_ids = {body["session_id"] for body in bodies[3:]}
+    assert len(anthropic_ids) == 1
+    assert len(other_ids) == 1
+    assert anthropic_ids != other_ids
+    assert len(next(iter(anthropic_ids))) == 32
+    # The messages sent are the ones given, not changed by the client.
+    assert messages == [{"role": "user", "content": "hi"}]
+
+
+def test_cached_token_counts_parsed_and_missing_or_null_is_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", FAKE_KEY)
+    with_details = _ok_payload(text="a")
+    with_details["usage"]["prompt_tokens_details"] = {"cached_tokens": 40, "cache_write_tokens": 12}
+    null_details = _ok_payload(text="b")
+    null_details["usage"]["prompt_tokens_details"] = {"cached_tokens": None, "cache_write_tokens": None}
+    no_details = _ok_payload(text="c")
+    details_null = _ok_payload(text="d")
+    details_null["usage"]["prompt_tokens_details"] = None
+    responses = [(200, body, {}) for body in (with_details, null_details, no_details, details_null)]
+    with _run_fake_server(responses) as server:
+        client = OpenRouterClient("some/model", base_url=server.base_url)
+        replies = [client.next_turn([{"role": "user", "content": "hi"}], build.TOOLS) for _ in range(4)]
+
+    assert (replies[0].tokens_cached, replies[0].tokens_cache_written) == (40, 12)
+    for reply in replies[1:]:
+        assert (reply.tokens_cached, reply.tokens_cache_written) == (0, 0)
 
 
 def test_parse_text_and_tool_call_reply(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -632,7 +677,7 @@ def test_openrouter_reply_event_logs_full_usage_and_metadata(
         "completion_tokens": 20,
         "total_tokens": 120,
         "cost": 0.12,
-        "prompt_tokens_details": {"cached_tokens": 50},
+        "prompt_tokens_details": {"cached_tokens": 50, "cache_write_tokens": 7},
     }
     usage2 = {"prompt_tokens": 110, "completion_tokens": 25, "cost": 0.18}
     resp1 = {
@@ -703,6 +748,11 @@ def test_openrouter_reply_event_logs_full_usage_and_metadata(
     assert log_lines[1].get("cost") is None
     assert "tokens" not in log_lines[1]
     assert log_lines[3]["usage"] == usage2
+    assert log_lines[0]["tokens"] == {"in": 100, "out": 20, "cached": 50, "cache_written": 7}
+    assert log_lines[3]["tokens"] == {"in": 110, "out": 25, "cached": 0, "cache_written": 0}
+    summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["tokens_cached"] == 50
+    assert summary["tokens_cache_written"] == 7
     run_info = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
     assert run_info["limits"]["max_tokens"] == 32000
     assert run_info["limits"]["timeout"] == REQUEST_TIMEOUT_SECONDS
@@ -851,3 +901,18 @@ def test_cutoff_null_arguments_openrouter_end_to_end(
     assert log_lines[1]["answer"] == build.CUT_OFF_CALL_NOT_RUN_TEXT
     assert log_lines[2]["tool"] == "next_step"
     assert log_lines[2]["answer"] == build.CUT_OFF_CALL_NOT_RUN_TEXT
+
+
+def test_odd_cache_counts_do_not_stop_a_run() -> None:
+    for odd in ("12", True, -1, 1.5, None):
+        data = {
+            "choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 5,
+                "completion_tokens": 1,
+                "cost": 0.1,
+                "prompt_tokens_details": {"cached_tokens": odd, "cache_write_tokens": odd},
+            },
+        }
+        reply = _parse_reply(data, require_cost=True)
+        assert (reply.tokens_in, reply.tokens_cached, reply.tokens_cache_written) == (5, 0, 0)

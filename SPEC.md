@@ -41,7 +41,9 @@ The prompt holds this text with exactly one worked example, built from bricks th
 
 `python -m buildtest.build DIR --llm mock:oracle|mock:random|openrouter:MODEL_ID --run 1 --out RUNS [--max-cost USD]`
 
-Every step is a new conversation, so cost does not grow with the length of the build. It holds: the rules with the worked example; the box of bricks, with how many of each are left; the LLM's own placements so far; a picture of its build so far with arrows for +x and +z; the instruction picture of this step.
+The whole run is one conversation. Bricks are built on bricks, so the model needs to remember how it read the earlier pictures; keeping its own reasoning, earlier answers and earlier pictures does that. Caching keeps the cost down: every request starts with the same messages as the one before (messages already sent are never changed), and the OpenRouter client sends one `session_id` per start of the program, and `cache_control` for `anthropic/` models, so that the provider can reuse them.
+
+The first step's user message holds: the rules with the worked example; the box of bricks, with how many of each are left; the LLM's own placements so far; a picture of its build so far with arrows for +x and +z; the instruction picture of the step. Each later step adds a user message with the same, but without the rules (they are given once). Every tool call is answered before the next user message, also when a step ends.
 
 Tools:
 
@@ -59,11 +61,12 @@ Further rules:
 
 Written to `RUNS/<model folder>/<llm>/<run>/`:
 
+- `conversation.json`: `{"step_ends": [...], "messages": [...]}`, the whole conversation (pictures as data URLs); `step_ends[i]` is the number of messages at the end of step i+1. Written atomically after every finished step, before `build.ldr`, `attempts.json` and `summary.json`, and not for an unfinished step. A resume cuts it to the last step in `summary.json` and is refused when the file is missing, unreadable or inconsistent.
 - `build.ldr`, with `0 STEP` lines, playable in any LDraw viewer. Saved after every step.
 - `log.jsonl`: never cut, so money spent in a failed step stays counted. One `reply` line per reply (raw message, model, provider, finish reason, usage, tokens, cost, seconds), then one line per tool call (step, tool, arguments, answer).
 - `attempts.json`: the placements of every `place_bricks` call per step, so that the scorer can tell whether a correction fixed a mistake.
-- `summary.json`: totals: cost, tokens, seconds, bricks opened, calls, replies cut off at the token limit, resumes, stop reason.
-- `run.json`: what was run: date, code version, hashes of task, pictures and rules, limits, versions. A resume is refused when task, pictures, rules, code or AI model differ.
+- `summary.json`: totals: cost, tokens (in, out, `tokens_cached`, `tokens_cache_written`), seconds, bricks opened, calls, replies cut off at the token limit, resumes, stop reason.
+- `run.json`: what was run: date, code version, hashes of task, pictures and rules, limits, versions, and `"memory": "whole run"`. A resume is refused when task, pictures, rules, code, AI model or memory differ (so a run made before the conversation was kept cannot be resumed).
 - A run that stops part way (cost limit, error) can go on from its last finished step with `--resume`.
 
 LLM clients share one small interface. `mock:oracle` and `mock:random` get their placements from a file given with `--script`, made by `score.py --make-script`, so the builder itself still never reads the truth. `openrouter:` uses the chat completions API with tools and images, the key only from the environment variable `OPENROUTER_API_KEY`, retries on 429 and 5xx, and stops before a call when `--max-cost` is reached. It logs the cost the API returns. Tests cover it with a fake HTTP server.

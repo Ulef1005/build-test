@@ -112,7 +112,7 @@ class FakeRenderer:
 
 
 class RecordingMockClient(build.MockClient):
-    """MockClient that records initial message counts for each step."""
+    """MockClient that records the message count and the step message at the start of each step."""
 
     def __init__(self, steps: list[list[dict[str, Any]]]) -> None:
         super().__init__(steps)
@@ -120,10 +120,39 @@ class RecordingMockClient(build.MockClient):
         self.first_user_contents: list[list[dict[str, Any]]] = []
 
     def next_turn(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> build.ClientReply:
-        if not any(msg.get("role") == "assistant" for msg in messages):
+        last = messages[-1]
+        content = last.get("content")
+        if (
+            last.get("role") == "user"
+            and isinstance(content, list)
+            and str(content[0].get("text", "")).startswith("Model: ")
+        ):
             self.initial_message_lengths.append(len(messages))
-            self.first_user_contents.append(list(messages[0]["content"]))
+            self.first_user_contents.append(list(content))
         return super().next_turn(messages, tools)
+
+
+def _last_step_text(messages: list[dict[str, Any]]) -> str:
+    for message in reversed(messages):
+        content = message.get("content")
+        if message.get("role") == "user" and isinstance(content, list):
+            for part in content:
+                if part.get("type") == "text" and str(part["text"]).startswith("Model: "):
+                    return str(part["text"])
+    return ""
+
+
+def _read_conversation(run_dir: pathlib.Path) -> dict[str, Any]:
+    return json.loads((run_dir / "conversation.json").read_text(encoding="utf-8"))
+
+
+def _step_texts(messages: list[dict[str, Any]]) -> list[str]:
+    texts: list[str] = []
+    for message in messages:
+        content = message.get("content")
+        if message.get("role") == "user" and isinstance(content, list):
+            texts.extend(str(part["text"]) for part in content if part.get("type") == "text")
+    return texts
 
 
 class ScriptedTurnClient(build.Client):
@@ -141,7 +170,7 @@ class ScriptedTurnClient(build.Client):
         return reply
 
 
-def test_mock_oracle_run_outputs_and_fresh_conversations(tmp_path: pathlib.Path, monkeypatch) -> None:
+def test_mock_oracle_run_outputs_and_one_conversation(tmp_path: pathlib.Path, monkeypatch) -> None:
     lib_dir = _make_ldraw_lib(tmp_path)
     monkeypatch.setenv("LDRAW_DIR", str(lib_dir))
     model_dir = _make_model_dir(tmp_path)
@@ -164,15 +193,20 @@ def test_mock_oracle_run_outputs_and_fresh_conversations(tmp_path: pathlib.Path,
         renderer=renderer,
     )
 
-    assert client.initial_message_lengths == [1, 1]
-    for content in client.first_user_contents:
+    assert client.initial_message_lengths == [1, 6]
+    for index, content in enumerate(client.first_user_contents):
         text_joined = "\n".join(b["text"] for b in content if b["type"] == "text")
-        assert "3622" in text_joined
+        assert ("3622" in text_joined) == (index == 0)
+        assert ("Rules:" in text_joined) == (index == 0)
+        assert f"Step {index + 1} of 2." in text_joined
         images = [b["image_url"]["url"] for b in content if b["type"] == "image_url"]
         assert len(images) == 2
         assert all(url.startswith("data:image/png;base64,") for url in images)
 
     run_dir = out_root / "twobrick" / "mock-oracle" / "1"
+    conversation = _read_conversation(run_dir)
+    assert conversation["step_ends"] == [5, 10]
+    assert len(conversation["messages"]) == 10
     build_ldr = (run_dir / "build.ldr").read_text(encoding="utf-8")
     assert sum(1 for line in build_ldr.splitlines() if line.strip() == "0 STEP") == 2
     assert "3001.dat" in build_ldr
@@ -684,6 +718,9 @@ def test_resume_validation_and_log_truncation(
     (run4_dir / "run.json").write_text(run_info_text, encoding="utf-8")
     (run4_dir / "build.ldr").write_text("0 twobrick\n0 STEP\n", encoding="utf-8")
     (run4_dir / "attempts.json").write_text("[]\n", encoding="utf-8")
+    (run4_dir / "conversation.json").write_text(
+        json.dumps({"step_ends": [1], "messages": [{"role": "user", "content": "x"}]}), encoding="utf-8"
+    )
     (run4_dir / "summary.json").write_text(
         json.dumps(
             {
@@ -720,6 +757,8 @@ def test_resume_validation_and_log_truncation(
     assert resumed["cost"] == pytest.approx(0.99)
     assert resumed["tokens_in"] == 999
     assert resumed["tokens_out"] == 999
+    assert resumed["tokens_cached"] == 0
+    assert resumed["tokens_cache_written"] == 0
     assert resumed["calls"] == {"look_at_brick": 0, "read_brick_data": 0, "place_bricks": 2, "next_step": 2}
     final_log = [json.loads(line) for line in (run4_dir / "log.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [(ev["step"], ev["tool"]) for ev in final_log] == [
@@ -903,7 +942,12 @@ def test_tool_messages_text_only_and_one_user_picture_message(tmp_path: pathlib.
     assert "3001" in pic_parts[0]["text"]
     assert "place_bricks" in pic_parts[2]["text"]
 
-    assert len(client.seen_histories[2]) == 1
+    step2_history = client.seen_histories[2]
+    assert len(step2_history) == 9
+    assert step2_history[:8] == client.seen_histories[1] + step2_history[6:8]
+    step2_text = step2_history[-1]["content"][0]["text"]
+    assert step2_text.startswith("Model: twobrick. Step 2 of 2.")
+    assert "Rules:" not in step2_text
 
 
 def test_count_build_ldr_steps_skips_step_header(tmp_path: pathlib.Path) -> None:
@@ -963,7 +1007,7 @@ def test_resume_keeps_failed_step_cost_and_appends_log(tmp_path: pathlib.Path, m
             self.step3_calls = 0
 
         def next_turn(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> build.ClientReply:
-            text = str(messages[0]["content"][0]["text"])
+            text = _last_step_text(messages)
             if "Step 1 of 3" in text:
                 return build.ClientReply(
                     text="",
@@ -1068,7 +1112,7 @@ def test_resume_after_kill_after_first_save_write(tmp_path: pathlib.Path, monkey
         nonlocal replace_count
         replace_count += 1
         orig_replace(src, dst)
-        if replace_count == 2:
+        if replace_count == 3:
             raise RuntimeError("killed after build.ldr")
 
     monkeypatch.setattr(os, "replace", kill_after_first)
@@ -1108,7 +1152,7 @@ def test_resume_after_kill_on_second_save_file(tmp_path: pathlib.Path, monkeypat
     def kill_on_second_file(src, dst) -> None:
         nonlocal replace_count
         replace_count += 1
-        if replace_count == 6:
+        if replace_count == 8:
             raise RuntimeError("killed replacing attempts.json")
         orig_replace(src, dst)
 
@@ -1144,7 +1188,7 @@ def test_resume_after_kill_on_third_save_file(tmp_path: pathlib.Path, monkeypatc
     def kill_on_third_file(src, dst) -> None:
         nonlocal replace_count
         replace_count += 1
-        if replace_count == 7:
+        if replace_count == 9:
             raise RuntimeError("killed replacing summary.json")
         orig_replace(src, dst)
 
@@ -1547,8 +1591,9 @@ def test_run_json_written_once_and_resume_checks(tmp_path: pathlib.Path, monkeyp
 
     run_dir = out_root / "twobrick" / "mock-oracle" / "1"
     run_info = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
-    for key in ("date", "code_version", "task_sha256", "pictures_sha256", "rules_sha256", "llm", "limits", "versions", "ldconfig_sha256"):
+    for key in ("date", "code_version", "task_sha256", "pictures_sha256", "rules_sha256", "llm", "memory", "limits", "versions", "ldconfig_sha256"):
         assert key in run_info
+    assert run_info["memory"] == "whole run"
     assert set(run_info["limits"]) == {"turns", "looks", "placements", "max_tokens", "timeout", "max_cost"}
     assert set(run_info["versions"]) == {"python", "three", "chrome"}
 
@@ -1769,3 +1814,265 @@ def test_cutoff_next_step_null_arguments(tmp_path: pathlib.Path, monkeypatch) ->
     assert summary["replies_cut_off"] == 1
     assert summary["calls"] == {"look_at_brick": 0, "read_brick_data": 0, "place_bricks": 2, "next_step": 2}
     assert summary["placed_per_step"] == [1, 1]
+
+
+STEP1 = [{"brick": "3001", "colour": 4, "x": 0, "z": 0, "y": 0, "yaw": 0}]
+STEP2 = [{"brick": "3003", "colour": 1, "x": 1, "z": 0, "y": 3, "yaw": 0}]
+
+
+def _stopped_after_step1(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tokens_cached: int = 0,
+    tokens_cache_written: int = 0,
+) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    monkeypatch.setenv("LDRAW_DIR", str(_make_ldraw_lib(tmp_path)))
+    model_dir = _make_model_dir(tmp_path)
+    out_root = tmp_path / "runs"
+    reply = _place_and_next(STEP1, "1")
+    reply.cost = 0.5
+    reply.tokens_cached = tokens_cached
+    reply.tokens_cache_written = tokens_cache_written
+    summary = build.run_build(
+        model_dir, ScriptedTurnClient([reply]), out_root, "mock:oracle", 1, max_cost=0.4, renderer=FakeRenderer()
+    )
+    assert summary["stop_reason"] == "cost_limit"
+    return model_dir, out_root, out_root / "twobrick" / "mock-oracle" / "1"
+
+
+def test_second_step_request_keeps_first_step_as_prefix_and_rules_once(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LDRAW_DIR", str(_make_ldraw_lib(tmp_path)))
+    model_dir = _make_model_dir(tmp_path)
+    client = ScriptedTurnClient(
+        [
+            build.ClientReply(text="", tool_calls=[build.ToolCall("look_at_brick", {"brick": "3001"}, "l1")]),
+            _place_and_next(STEP1, "1"),
+            _place_and_next(STEP2, "2"),
+        ]
+    )
+    build.run_build(model_dir, client, tmp_path / "runs", "mock:oracle", 1, renderer=FakeRenderer())
+
+    step1_last = client.seen_histories[1]
+    step2_first = client.seen_histories[2]
+    assert len(step2_first) > len(step1_last)
+    assert step2_first[: len(step1_last)] == step1_last
+    rules_block = f"Rules:\n{build.RULES_TEXT}"
+    assert sum(text.count(rules_block) for text in _step_texts(step2_first)) == 1
+    assert rules_block in step1_last[0]["content"][0]["text"]
+    step2_text = _last_step_text(step2_first)
+    assert step2_text.startswith("Model: twobrick. Step 2 of 2.")
+    assert "Rules:" not in step2_text
+    assert "Box of bricks left:" in step2_text
+    assert "Your placements so far:\nStep 1: " in step2_text
+    assert "All steps are one conversation" in build.RULES_TEXT
+
+
+def test_resume_after_stop_sends_saved_conversation(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    model_dir, out_root, run_dir = _stopped_after_step1(tmp_path, monkeypatch)
+    saved = _read_conversation(run_dir)
+    assert saved["step_ends"] == [len(saved["messages"])]
+
+    client = ScriptedTurnClient([_place_and_next(STEP2, "2")])
+    summary = build.run_build(
+        model_dir, client, out_root, "mock:oracle", 1, max_cost=2.0, resume=True, renderer=FakeRenderer()
+    )
+    assert summary["stop_reason"] == "done"
+    first_request = client.seen_histories[0]
+    assert first_request[:-1] == saved["messages"]
+    assert "Step 2 of 2." in first_request[-1]["content"][0]["text"]
+    assert "Rules:" not in first_request[-1]["content"][0]["text"]
+    final = _read_conversation(run_dir)
+    assert len(final["step_ends"]) == 2
+    assert final["step_ends"][0] == len(saved["messages"])
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "missing",
+        "not json",
+        "not an object",
+        "no step_ends",
+        "too few step_ends",
+        "not increasing",
+        "out of range",
+        "zero",
+        "not an int",
+        "messages not a list",
+    ],
+)
+def test_resume_refuses_missing_or_damaged_conversation(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    model_dir, out_root, run_dir = _stopped_after_step1(tmp_path, monkeypatch)
+    messages = _read_conversation(run_dir)["messages"]
+    n = len(messages)
+    path = run_dir / "conversation.json"
+    texts = {
+        "not json": "{broken",
+        "not an object": "[]",
+        "no step_ends": json.dumps({"messages": messages}),
+        "too few step_ends": json.dumps({"step_ends": [], "messages": messages}),
+        "not increasing": json.dumps({"step_ends": [n, n], "messages": messages}),
+        "out of range": json.dumps({"step_ends": [n + 1], "messages": messages}),
+        "zero": json.dumps({"step_ends": [0], "messages": messages}),
+        "not an int": json.dumps({"step_ends": ["5"], "messages": messages}),
+        "messages not a list": json.dumps({"step_ends": [n], "messages": "x"}),
+    }
+    if damage == "missing":
+        path.unlink()
+    else:
+        path.write_text(texts[damage], encoding="utf-8")
+    client = ScriptedTurnClient([_place_and_next(STEP2, "2")])
+    with pytest.raises(build.BuildError, match="conversation.json"):
+        build.run_build(model_dir, client, out_root, "mock:oracle", 1, max_cost=2.0, resume=True, renderer=FakeRenderer())
+    assert client.index == 0
+    assert '"resume"' not in (run_dir / "log.jsonl").read_text(encoding="utf-8")
+
+
+def test_resume_refuses_run_without_memory_key(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    model_dir, out_root, run_dir = _stopped_after_step1(tmp_path, monkeypatch)
+    info = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    assert info["memory"] == "whole run"
+    del info["memory"]
+    (run_dir / "run.json").write_text(json.dumps(info), encoding="utf-8")
+    with pytest.raises(build.BuildError, match="memory differ"):
+        build.run_build(
+            model_dir,
+            ScriptedTurnClient([_place_and_next(STEP2, "2")]),
+            out_root,
+            "mock:oracle",
+            1,
+            max_cost=2.0,
+            resume=True,
+            renderer=FakeRenderer(),
+        )
+
+
+def test_conversation_one_step_ahead_of_summary_is_cut(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LDRAW_DIR", str(_make_ldraw_lib(tmp_path)))
+    model_dir = _make_model_dir(tmp_path)
+    out_root = tmp_path / "runs"
+
+    orig_replace = os.replace
+    replace_count = 0
+
+    def kill_on_attempts_of_step2(src, dst) -> None:
+        nonlocal replace_count
+        replace_count += 1
+        if replace_count == 8:
+            raise RuntimeError("killed replacing attempts.json")
+        orig_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", kill_on_attempts_of_step2)
+    with pytest.raises(RuntimeError, match="killed replacing attempts.json"):
+        build.run_build(model_dir, build.MockClient([STEP1, STEP2]), out_root, "mock:oracle", 1, renderer=FakeRenderer())
+    monkeypatch.setattr(os, "replace", orig_replace)
+
+    run_dir = out_root / "twobrick" / "mock-oracle" / "1"
+    ahead = _read_conversation(run_dir)
+    assert len(ahead["step_ends"]) == 2
+    assert json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))["last_step"] == 1
+
+    client = ScriptedTurnClient([_place_and_next(STEP2, "2")])
+    resumed = build.run_build(model_dir, client, out_root, "mock:oracle", 1, resume=True, renderer=FakeRenderer())
+    assert resumed["stop_reason"] == "done"
+    first_request = client.seen_histories[0]
+    assert first_request[:-1] == ahead["messages"][: ahead["step_ends"][0]]
+    final = _read_conversation(run_dir)
+    assert len(final["step_ends"]) == 2
+    assert final["step_ends"][0] == ahead["step_ends"][0]
+
+
+def test_every_tool_call_in_final_conversation_has_one_answer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LDRAW_DIR", str(_make_ldraw_lib(tmp_path)))
+    model_dir = _make_model_dir(tmp_path)
+    replies = [
+        # A reply cut off in the middle of its calls.
+        build.ClientReply(
+            text="too long",
+            tool_calls=[
+                build.ToolCall("place_bricks", {"_raw": "{"}, "c1"),
+                build.ToolCall("next_step", {"_raw": None}, "c2"),
+            ],
+            finish_reason="length",
+        ),
+        # Four place_bricks in one reply: the third ends the step, the fourth is not run.
+        build.ClientReply(
+            text="",
+            tool_calls=[build.ToolCall("place_bricks", {"placements": STEP1}, f"c{i}") for i in (3, 4, 5, 6)],
+        ),
+        _place_and_next(STEP2, "2"),
+    ]
+    summary = build.run_build(
+        model_dir, ScriptedTurnClient(replies), tmp_path / "runs", "mock:oracle", 1, renderer=FakeRenderer()
+    )
+    assert summary["stop_reason"] == "done"
+
+    run_dir = tmp_path / "runs" / "twobrick" / "mock-oracle" / "1"
+    conversation = _read_conversation(run_dir)
+    messages = conversation["messages"]
+    asked = [call["id"] for msg in messages if msg["role"] == "assistant" for call in msg.get("tool_calls", [])]
+    answered = [msg["tool_call_id"] for msg in messages if msg["role"] == "tool"]
+    assert sorted(asked) == ["c1", "c2", "c3", "c4", "c5", "c6", "n2", "p2"]
+    assert sorted(answered) == sorted(asked)
+    assert conversation["step_ends"][-1] == len(messages)
+    # The step message of step 2 follows the answers of step 1 directly.
+    step2_start = conversation["step_ends"][0]
+    assert messages[step2_start - 1]["role"] in ("tool", "user")
+    assert _step_texts([messages[step2_start]])[0].startswith("Model: twobrick. Step 2 of 2.")
+
+
+def test_cached_token_fields_reach_log_and_summary(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    model_dir, out_root, run_dir = _stopped_after_step1(tmp_path, monkeypatch, tokens_cached=5, tokens_cache_written=2)
+    reply = _place_and_next(STEP2, "2")
+    reply.tokens_cached = 4
+    reply.tokens_cache_written = 1
+    summary = build.run_build(
+        model_dir, ScriptedTurnClient([reply]), out_root, "mock:oracle", 1, max_cost=2.0, resume=True, renderer=FakeRenderer()
+    )
+    assert summary["tokens_cached"] == 9
+    assert summary["tokens_cache_written"] == 3
+    assert json.loads((run_dir / "summary.json").read_text(encoding="utf-8")) == summary
+    events = [json.loads(line) for line in (run_dir / "log.jsonl").read_text(encoding="utf-8").splitlines()]
+    reply_tokens = [ev["tokens"] for ev in events if ev["tool"] == "reply"]
+    assert reply_tokens == [
+        {"in": 0, "out": 0, "cached": 5, "cache_written": 2},
+        {"in": 0, "out": 0, "cached": 4, "cache_written": 1},
+    ]
+
+
+def test_mock_client_plays_right_step_with_long_conversation() -> None:
+    def step_message(step: int) -> dict[str, Any]:
+        text = f"Model: m. Step {step} of 3.\n\nBox of bricks left:\n[]"
+        return {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": text},
+                {"type": "text", "text": f"Instruction picture for step {step}:"},
+            ],
+        }
+
+    picture_message = {
+        "role": "user",
+        "content": [{"type": "text", "text": "Picture of place_bricks for step 1 (your build so far)"}],
+    }
+    nudge = {"role": "user", "content": [{"type": "text", "text": "Please use the tools."}]}
+    stale = {"role": "assistant", "content": "Step 1 of 3 was easy."}
+    tool = {"role": "tool", "tool_call_id": "x", "content": "Step 1 finished."}
+    marks = [[{"brick": "a"}], [{"brick": "b"}], [{"brick": "c"}]]
+    client = build.MockClient(marks)
+
+    messages = [step_message(1), stale, tool, picture_message, step_message(2), stale, nudge]
+    reply = client.next_turn(messages, build.TOOLS)
+    assert reply.tool_calls[0].id == "mock_step2_place"
+    assert reply.tool_calls[0].arguments == {"placements": marks[1]}
+
+    messages += [tool, picture_message, step_message(3), picture_message]
+    reply = client.next_turn(messages, build.TOOLS)
+    assert reply.tool_calls[0].id == "mock_step3_place"
+    assert reply.tool_calls[0].arguments == {"placements": marks[2]}
