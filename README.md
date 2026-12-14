@@ -13,7 +13,7 @@ The test shows how well an AI model can
 
 **First results:** [ulef1005.github.io/build-test](https://ulef1005.github.io/build-test/)
 
-**Status:** early version. Three AI models have built the first test build, a house of 106 bricks, once or twice each. That is too little for a ranking.
+**Status:** early version. Four AI models have built the first test build, a house of 106 bricks, a few times each. That is too little for a ranking.
 
 ## How it works
 
