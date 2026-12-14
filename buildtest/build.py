@@ -42,7 +42,7 @@ RULES_TEXT = (
     "Goal: build the model exactly as the instruction pictures show it, one step at a time: "
     "the right brick in the right colour, place and turn. Place every new brick of the step.\n"
     "Pictures: in the instruction picture, the new bricks of the step are pink, and "
-    "their real colours and counts are in the strip below the pictures. "
+    "their real colours, counts and part numbers are in the strip below the pictures. "
     "The left picture is from the front, the right one from behind. "
     "The picture of your build has the same two views from the same two camera directions, "
     "with +x and +z arrows. The first brick may go anywhere, but turn it so that your build looks "

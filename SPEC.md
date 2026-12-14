@@ -33,7 +33,7 @@ The prompt holds this text with exactly one worked example, built from bricks th
 
 - Flattens sub-models (their steps are placed before the step that uses them), follows `~Moved to` parts, drops the sub-models and parts named with `--drop`, removes empty steps and numbers the rest from 1.
 - Writes `truth.ldr` (flat, `0 STEP` lines) and `task.json`: `name`, `steps` (number), `bricks` (a list of part number, colour number, colour name, title from the library, size in studs and plates, quantity for the whole build) and nothing about places or steps.
-- Writes `steps/001.png` and so on: the build after that step, seen from the front and from the back, the new bricks in pink, and a parts strip as in a printed manual (picture of each new brick and "2x").
+- Writes `steps/001.png` and so on: the build after that step, seen from the front and from the back, the new bricks in pink, and a parts strip as in a printed manual (picture of each new brick, "2x" and its part number, so that the test is about placing bricks and not about guessing part numbers).
 - Stops with a clear message when a part has no shape in the library, and says which.
 - `--check` replays the steps through the physics check and prints every complaint. It also names every new brick that can hardly be seen in either view. A model is usable only with none.
 

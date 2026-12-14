@@ -234,20 +234,20 @@ def compose_views(
 
 def compose_step_picture(
     build: Image.Image,
-    tiles: list[tuple[Image.Image, int]],
+    tiles: list[tuple[Image.Image, int, str]],
     tile_size: int = 128,
     margin: int = 12,
     label_height: int = 28,
     background: tuple[int, int, int] = (255, 255, 255),
     back: Image.Image | None = None,
 ) -> Image.Image:
-    """Put a parts box with a picture and "Nx" per tile below the build picture."""
+    """Put a parts box with a picture, "Nx" and the part number per tile below the build picture."""
     if back is not None:
         build = compose_views(build, back, background=background)
     if not tiles:
         return build.convert("RGB")
     width = max(build.width, tile_size + 2 * margin)
-    cell_h = tile_size + label_height
+    cell_h = tile_size + 2 * label_height
     per_row = max(1, (width - margin) // (tile_size + margin))
     rows = math.ceil(len(tiles) / per_row)
     box_h = margin + rows * (cell_h + margin)
@@ -261,15 +261,16 @@ def compose_step_picture(
         row_w = len(row_tiles) * (tile_size + margin) - margin
         x0 = (width - row_w) // 2
         y0 = build.height + margin + row * (cell_h + margin)
-        for col, (image, count) in enumerate(row_tiles):
+        for col, (image, count, number) in enumerate(row_tiles):
             x = x0 + col * (tile_size + margin)
             thumb = image.convert("RGB").copy()
             thumb.thumbnail((tile_size, tile_size))
             canvas.paste(thumb, (x + (tile_size - thumb.width) // 2, y0 + (tile_size - thumb.height) // 2))
-            label = f"{count}x"
-            bounds = draw.textbbox((0, 0), label, font=font)
-            text_w = bounds[2] - bounds[0]
-            draw.text((x + (tile_size - text_w) // 2 - bounds[0], y0 + tile_size + 2), label, fill=(0, 0, 0), font=font)
+            for line, label in enumerate((f"{count}x", number)):
+                bounds = draw.textbbox((0, 0), label, font=font)
+                text_w = bounds[2] - bounds[0]
+                text_y = y0 + tile_size + 2 + line * label_height
+                draw.text((x + (tile_size - text_w) // 2 - bounds[0], text_y), label, fill=(0, 0, 0), font=font)
     return canvas
 
 
