@@ -61,6 +61,7 @@ def test_identical_copy(tmp_path):
         assert result["by_tolerance"][tol]["of"] == 5
     assert result["mistakes"] == []
     assert result["steps_before_first_mistake"] == 3
+    assert result["steps_fully_right"] == {"right": 3, "of": 3}
 
 
 def test_no_odd_angles_key_for_upright_truth(tmp_path, capsys):
@@ -116,6 +117,7 @@ def test_one_brick_moved_one_stud(tmp_path):
     assert result["mistakes"][0]["type"] == "wrong place"
     assert "3001" in result["mistakes"][0]["part"]
     assert result["steps_before_first_mistake"] == 0
+    assert result["steps_fully_right"] == {"right": 2, "of": 3}
 
 
 def test_plate_moved_8_ldu_higher(tmp_path):
