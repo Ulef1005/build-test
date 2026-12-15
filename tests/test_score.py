@@ -666,3 +666,14 @@ def test_summary_json_that_is_not_text_names_the_file(tmp_path):
     (run_dir / "summary.json").write_bytes(b"\xff\xfe{")
     with pytest.raises(ValueError, match="summary.json"):
         score.score_build(model_dir, run_dir)
+
+
+def test_placement_to_bricks_centre_matches_corner():
+    corner, _ = score._placement_to_bricks(
+        [{"brick": "3622", "colour": 1, "x": 4, "y": 3, "z": 2, "yaw": 90}], 1
+    )
+    centre, _ = score._placement_to_bricks(
+        [{"brick": "3622", "colour": 1, "x": 4.5, "y": 4.5, "z": 3.5, "yaw": 90, "at": "centre"}], 1
+    )
+    assert np.allclose(corner[0].origin, centre[0].origin)
+    assert np.allclose(corner[0].matrix, centre[0].matrix)

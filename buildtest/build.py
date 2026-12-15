@@ -79,7 +79,8 @@ RULES_TEXT = (
 ODD_ANGLES_TEXT = (
     "Some bricks of this model are tilted, or turned by angles other than quarter turns. "
     "pitch turns a brick about the x axis in degrees (its +z side goes up); roll turns it about the z axis "
-    "(its +x side goes up). Roll is applied first, then pitch, then yaw.\n"
+    "(its +x side goes up). Roll is applied first, then pitch, then yaw. "
+    "The check for overlaps skips tilted bricks and bricks turned by other angles than quarter turns.\n"
     "For any brick you may give its centre instead of its low corner: add \"at\": \"centre\". "
     "Then x and z are the centre of the brick's body in studs and y the height of that centre in plates, "
     "measured as if the brick were not turned: the centre stays in the same place whatever yaw, pitch and roll you give. "

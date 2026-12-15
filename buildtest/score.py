@@ -368,7 +368,8 @@ def _placement_to_bricks(placements: list[dict], step: int) -> tuple[list[Brick]
         try:
             part_name = str(item["brick"])
             colour = int(item["colour"])
-            origin, matrix = ldraw.place(
+            place_fn = ldraw.place_centre if item.get("at") == "centre" else ldraw.place
+            origin, matrix = place_fn(
                 part_name,
                 float(item["x"]),
                 float(item["y"]),
