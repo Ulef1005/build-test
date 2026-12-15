@@ -380,11 +380,14 @@ def _build_task(name: str, placed_steps: list[list[physics.Placed]]) -> dict:
                 "quantity": counts[(part, colour)],
             }
         )
-    return {
+    task = {
         "name": name,
         "steps": len(placed_steps),
         "bricks": bricks,
     }
+    if any(not physics._is_upright_quarter_turn(item.matrix) for step in placed_steps for item in step):
+        task["odd_angles"] = True
+    return task
 
 
 def _truth_points(placed_steps: list[list[physics.Placed]]) -> np.ndarray:

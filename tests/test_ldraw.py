@@ -89,6 +89,32 @@ def test_place_3001_origin() -> None:
     assert origin[2] == pytest.approx(20.0, abs=0.1)
 
 
+def test_place_centre_worked_example() -> None:
+    _require_library()
+    origin_a, matrix_a = ldraw.place("3622", 4, 3, 2, yaw=90)
+    origin_b, matrix_b = ldraw.place_centre("3622", 4.5, 4.5, 3.5, yaw=90)
+    assert np.allclose(origin_a, origin_b, atol=1e-6)
+    assert np.allclose(matrix_a, matrix_b, atol=1e-9)
+
+
+def test_place_centre_fixed_when_pitch_changes() -> None:
+    _require_library()
+    pts = ldraw.contact_points("3001")
+    c0 = (pts.min(axis=0) + pts.max(axis=0)) / 2.0
+    for pitch in (0.0, 20.0, 45.0, 90.0):
+        origin, matrix = ldraw.place_centre("3001", 3.0, 5.0, 2.0, yaw=30, pitch=pitch, roll=10)
+        assert np.allclose(origin + matrix @ c0, [60.0, -40.0, 40.0], atol=1e-6)
+
+
+def test_place_centre_without_shape(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    lib_dir = tmp_path / "ldraw"
+    (lib_dir / "parts").mkdir(parents=True)
+    (lib_dir / "p").mkdir(parents=True)
+    monkeypatch.setenv("LDRAW_DIR", str(lib_dir))
+    with pytest.raises(ldraw.LibraryError):
+        ldraw.place_centre("nothing", 0, 0, 0)
+
+
 def test_size_studs_plates() -> None:
     _require_library()
     assert ldraw.size_studs_plates("3001.dat") == pytest.approx((4.0, 2.0, 3.0))

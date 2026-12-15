@@ -115,6 +115,29 @@ def test_flatten_order_and_drop(tmp_path, capsys):
 
 
 @requires_ldraw
+def test_odd_angles_key_only_when_needed(tmp_path):
+    upright = _write_io(
+        tmp_path / "upright.io",
+        "1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n1 4 0 -24 0 0 0 -1 0 1 0 1 0 0 3001.dat\n",
+    )
+    out_upright = tmp_path / "upright"
+    assert prep.main([upright, "--name", "u", "--out", str(out_upright), "--no-pictures"]) == 0
+    task = json.loads((out_upright / "task.json").read_text(encoding="utf-8"))
+    assert "odd_angles" not in task
+
+    tilted = _write_io(
+        tmp_path / "tilted.io",
+        "1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n"
+        "1 4 0 -24 0 0.9397 0.3420 0 -0.3420 0.9397 0 0 0 1 3001.dat\n",
+    )
+    out_tilted = tmp_path / "tilted"
+    assert prep.main([tilted, "--name", "t", "--out", str(out_tilted), "--no-pictures"]) == 0
+    task = json.loads((out_tilted / "task.json").read_text(encoding="utf-8"))
+    assert task["odd_angles"] is True
+    assert list(task)[-1] == "odd_angles"
+
+
+@requires_ldraw
 def test_moved_part(tmp_path):
     io_path = _write_io(
         tmp_path / "moved.io",

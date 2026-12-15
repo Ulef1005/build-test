@@ -243,6 +243,91 @@ def test_mock_oracle_run_outputs_and_one_conversation(tmp_path: pathlib.Path, mo
     assert summary["calls"] == {"look_at_brick": 0, "read_brick_data": 0, "place_bricks": 2, "next_step": 2}
 
 
+def _make_odd_model_dir(tmp_path: pathlib.Path) -> pathlib.Path:
+    model_dir = _make_model_dir(tmp_path, "oddmodel")
+    task_path = model_dir / "task.json"
+    task = json.loads(task_path.read_text(encoding="utf-8"))
+    task["odd_angles"] = True
+    task_path.write_text(json.dumps(task, indent=2), encoding="utf-8")
+    return model_dir
+
+
+def test_rules_and_tools_unchanged_without_odd_angles() -> None:
+    assert build._rules_text(False) == build.RULES_TEXT
+    assert build._tools_for(False) == build.TOOLS
+    props = build.TOOLS[2]["function"]["parameters"]["properties"]["placements"]["items"]["properties"]
+    assert "at" not in props
+    import hashlib
+
+    h = hashlib.sha256()
+    h.update(build.RULES_TEXT.encode("utf-8"))
+    h.update(b"\0")
+    h.update(json.dumps(build.TOOLS, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    assert build._rules_sha256() == h.hexdigest()
+
+
+def test_rules_and_tools_extended_with_odd_angles() -> None:
+    assert build._rules_text(True) == build.RULES_TEXT + "\n" + build.ODD_ANGLES_TEXT
+    tools = build._tools_for(True)
+    props = tools[2]["function"]["parameters"]["properties"]["placements"]["items"]["properties"]
+    assert props["at"] == {"type": "string", "enum": ["corner", "centre"]}
+    props_module = build.TOOLS[2]["function"]["parameters"]["properties"]["placements"]["items"]["properties"]
+    assert "at" not in props_module
+    assert build._rules_sha256(True) != build._rules_sha256(False)
+
+
+def test_at_refused_without_odd_angles_and_accepted_with(tmp_path: pathlib.Path, monkeypatch) -> None:
+    lib_dir = _make_ldraw_lib(tmp_path)
+    monkeypatch.setenv("LDRAW_DIR", str(lib_dir))
+    box = {("3001", 4): 1}
+    item = {"brick": "3001", "colour": 4, "x": 2.0, "z": 1.0, "y": 1.5, "yaw": 0, "at": "centre"}
+    placed, norm, error = build._validate_placements([item], 1, box, {}, 1)
+    assert placed is None and norm is None
+    assert error and "'at'" in error
+    placed, norm, error = build._validate_placements([item], 1, box, {}, 1, True)
+    assert error is None and placed is not None and norm is not None
+    assert norm[0]["at"] == "centre"
+    # centre of the 4 x 2 x 3 brick: low corner is (0, 0, 0)
+    corner_item = {"brick": "3001", "colour": 4, "x": 0, "z": 0, "y": 0, "yaw": 0, "at": "corner"}
+    placed_c, norm_c, error_c = build._validate_placements([corner_item], 1, box, {}, 1, True)
+    assert error_c is None and "at" not in norm_c[0]
+    assert placed_c[0].origin == pytest.approx(placed[0].origin)
+    bad = dict(item, at="middle")
+    _, _, error_bad = build._validate_placements([bad], 1, box, {}, 1, True)
+    assert error_bad
+
+
+def test_odd_angles_run_and_resume(tmp_path: pathlib.Path, monkeypatch) -> None:
+    lib_dir = _make_ldraw_lib(tmp_path)
+    monkeypatch.setenv("LDRAW_DIR", str(lib_dir))
+    model_dir = _make_odd_model_dir(tmp_path)
+    steps = [
+        [{"brick": "3001", "colour": 4, "x": 2, "z": 1, "y": 1.5, "yaw": 0, "at": "centre"}],
+        [{"brick": "3003", "colour": 1, "x": 1, "z": 0, "y": 3, "yaw": 0}],
+    ]
+    out_root = tmp_path / "runs"
+    summary = build.run_build(
+        model_dir=model_dir,
+        client=RecordingMockClient(steps),
+        out_root=out_root,
+        llm_name="mock:oracle",
+        run=1,
+        renderer=FakeRenderer(),
+    )
+    assert summary["stop_reason"] == "done"
+    run_dir = out_root / "oddmodel" / "mock-oracle" / "1"
+    run_json = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    assert run_json["rules_sha256"] == build._rules_sha256(True)
+    attempts = json.loads((run_dir / "attempts.json").read_text(encoding="utf-8"))
+    assert attempts[0]["placements"][0]["at"] == "centre"
+    conversation = _read_conversation(run_dir)
+    assert build.ODD_ANGLES_TEXT in "\n".join(_step_texts(conversation["messages"]))
+    # Replaying the saved attempts for a resume must work with the centre placement.
+    box = {("3001", 4): 1, ("3003", 1): 1}
+    placed, _, error = build._validate_placements(attempts[0]["placements"], 1, box, {}, 1, True)
+    assert error is None and placed is not None
+
+
 def test_fourth_place_bricks_refused_and_bad_input_counts(tmp_path: pathlib.Path, monkeypatch) -> None:
     lib_dir = _make_ldraw_lib(tmp_path)
     monkeypatch.setenv("LDRAW_DIR", str(lib_dir))

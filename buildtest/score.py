@@ -14,6 +14,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from buildtest import ldraw
+from buildtest import physics
 
 QUARTER_TURNS = (0, 90, 180, 270)
 TOLERANCES = (4.0, 8.0, 20.0)
@@ -680,6 +681,16 @@ def score_build(model_dir: str | os.PathLike[str], run_dir: str | os.PathLike[st
         "corrections": _score_corrections(truth_bricks, run_bricks, attempts_path),
         **run_summary,
     }
+    odd_truth = {
+        j for j, brick in enumerate(truth_bricks) if not physics._is_upright_quarter_turn(brick.matrix)
+    }
+    if odd_truth:
+        odd_right = sum(
+            1
+            for i, j in tol4_pairs
+            if j in odd_truth and run_bricks[i].colour == truth_bricks[j].colour
+        )
+        summary["odd_angles"] = {"right": odd_right, "of": len(odd_truth)}
     out_path = os.path.join(run_dir, "score.json")
     tmp_path = ""
     try:
@@ -837,6 +848,8 @@ def _run_score(args: argparse.Namespace) -> int:
         counts = summary["by_tolerance"][key]
         print(f"tolerance {key}: right {counts['right']} of {counts['of']}, right place {counts['right_place']}")
     print(f"joints: right {summary['joints']['right']} of {summary['joints']['of']}")
+    if "odd_angles" in summary:
+        print(f"odd angles: right {summary['odd_angles']['right']} of {summary['odd_angles']['of']}")
     print(f"steps_before_first_mistake: {summary['steps_before_first_mistake']}")
     if summary["finished"] is False:
         print(f"UNFINISHED: stopped after {summary['steps_done']} steps ({summary['stop_reason']})")

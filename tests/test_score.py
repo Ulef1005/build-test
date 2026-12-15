@@ -63,6 +63,33 @@ def test_identical_copy(tmp_path):
     assert result["steps_before_first_mistake"] == 3
 
 
+def test_no_odd_angles_key_for_upright_truth(tmp_path, capsys):
+    model_dir, run_dir = _setup_dirs(tmp_path, _truth_bricks())
+    result = score.score_build(model_dir, run_dir)
+    assert "odd_angles" not in result
+    assert score.main([str(model_dir), str(run_dir)]) == 0
+    assert "odd angles" not in capsys.readouterr().out
+
+
+def test_odd_angles_counts(tmp_path, capsys):
+    truth = _truth_bricks()
+    origin, matrix = ldraw.place("3001.dat", x=6, y=0, z=0, yaw=0, pitch=30)
+    truth.append(score.Brick("3001.dat", 1, origin, matrix, 3))
+    origin2, matrix2 = ldraw.place("3001.dat", x=12, y=0, z=0, yaw=0, roll=30)
+    truth.append(score.Brick("3001.dat", 1, origin2, matrix2, 3))
+    model_dir = tmp_path / "model"
+    run_dir = tmp_path / "run"
+    model_dir.mkdir()
+    run_dir.mkdir()
+    _write_ldr(model_dir / "truth.ldr", truth)
+    run = truth[:-1]
+    _write_ldr(run_dir / "build.ldr", run)
+    result = score.score_build(model_dir, run_dir)
+    assert result["odd_angles"] == {"right": 1, "of": 2}
+    assert score.main([str(model_dir), str(run_dir)]) == 0
+    assert "odd angles: right 1 of 2" in capsys.readouterr().out
+
+
 def test_moved_and_turned_90(tmp_path):
     rot_mat = ldraw.Ry(90)
     shift = np.array([40.0, 0.0, 20.0])
