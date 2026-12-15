@@ -148,3 +148,27 @@ def test_cli(setup, tmp_path: pathlib.Path, capsys) -> None:
     assert "stop_reason=done steps=2 placed=2 errors=0" in capsys.readouterr().out
     rc = oneshot.main(["answer", str(model_dir), str(book), str(answer_file), "--run-dir", str(run_dir), "--llm", "x"])
     assert rc == 2
+
+
+def test_review_guards(setup, tmp_path: pathlib.Path) -> None:
+    model_dir, book = setup
+    answer = json.dumps({"steps": [STEP1]})
+    # a folder with any file in it is refused, not only one with build.ldr
+    busy = tmp_path / "busy"
+    busy.mkdir()
+    (busy / "run.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(oneshot.OneShotError):
+        oneshot.write_run(model_dir, book, answer, busy, "test:llm")
+    # a short answer says how many steps it answered; bad meta values become 0
+    summary = oneshot.write_run(model_dir, book, answer, tmp_path / "short", "test:llm", {"cost": "0.5"})
+    assert summary["answered_steps"] == 1
+    assert summary["cost"] == 0
+    # a booklet with another step count is refused
+    data = json.loads((book / "booklet.json").read_text(encoding="utf-8"))
+    data["steps"] = data["steps"][:1]
+    (book / "booklet.json").write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(oneshot.OneShotError):
+        oneshot.make_request(model_dir, book)
+    # the request file must stay outside the repository
+    assert oneshot.main(["request", str(model_dir), str(book), "--out", str(booklet.REPO_ROOT / "req.json")]) == 2
+    assert not (booklet.REPO_ROOT / "req.json").exists()

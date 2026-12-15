@@ -61,6 +61,11 @@ def _image_part(path: pathlib.Path) -> dict[str, Any]:
     return {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{data}"}}
 
 
+def _check_step_count(task: dict[str, Any], info: dict[str, Any]) -> None:
+    if len(info["steps"]) != int(task["steps"]):
+        raise OneShotError(f"the booklet has {len(info['steps'])} steps, the build {task['steps']}")
+
+
 def make_request(model_dir: str | pathlib.Path, booklet_dir: str | pathlib.Path) -> list[dict[str, Any]]:
     """Return the content parts shown to the model."""
     model_path = pathlib.Path(model_dir)
@@ -68,6 +73,7 @@ def make_request(model_dir: str | pathlib.Path, booklet_dir: str | pathlib.Path)
     task = build._load_task(model_path)
     odd = task.get("odd_angles") is True
     info = booklet_mod.load_booklet(base)
+    _check_step_count(task, info)
     parts = json.loads((base / "parts.json").read_text(encoding="utf-8"))
     content: list[dict[str, Any]] = [
         {"type": "text", "text": "Rules:\n" + rules_text(odd)},
@@ -117,9 +123,10 @@ def write_run(
     """Turn the model's answer into a run folder that score.py can score."""
     model_path = pathlib.Path(model_dir)
     run_path = pathlib.Path(run_dir)
-    if (run_path / "build.ldr").exists():
-        raise OneShotError(f"run folder already holds build.ldr: {run_path}")
+    if run_path.exists() and any(run_path.iterdir()):
+        raise OneShotError(f"run folder is not empty: {run_path}")
     task = build._load_task(model_path)
+    _check_step_count(task, booklet_mod.load_booklet(booklet_dir))
     odd = task.get("odd_angles") is True
     total_steps = int(task["steps"])
     task_bricks: list[dict[str, Any]] = task["bricks"]
@@ -180,9 +187,11 @@ def write_run(
         "physics_problems": physics.complaints(all_placed),
         "errors": errors,
         "extra_steps": extra_steps,
+        "answered_steps": min(len(lists), total_steps),
     }
     for key in ("tokens_in", "tokens_out", "tokens_cached", "tokens_cache_written", "cost", "seconds"):
-        summary[key] = meta_in.get(key, 0)
+        value = meta_in.get(key, 0)
+        summary[key] = value if build._is_number(value) else 0
     (run_path / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
     run_info = {
@@ -217,6 +226,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "request":
+            if booklet_mod.is_inside_repo(args.out):
+                raise OneShotError(f"the request holds booklet pages; write it outside the repository: {args.out}")
             content = make_request(args.model_dir, args.booklet_dir)
             pathlib.Path(args.out).write_text(json.dumps({"content": content}), encoding="utf-8")
             return 0

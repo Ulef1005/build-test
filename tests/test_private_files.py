@@ -29,6 +29,6 @@ def test_no_tracked_pdf_or_booklets() -> None:
         if not name:
             continue
         path = pathlib.PurePosixPath(name)
-        if name.lower().endswith(".pdf") or "booklets" in path.parts:
+        if name.lower().endswith(".pdf") or "booklets" in [part.lower() for part in path.parts]:
             bad.append(name)
     assert bad == [], f"private files are tracked: {bad}"

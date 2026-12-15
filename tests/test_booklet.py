@@ -109,3 +109,31 @@ def test_cli(tmp_path: pathlib.Path, monkeypatch, capsys) -> None:
     page_map.write_text(json.dumps({"steps": [["1", 4]], "cover_page": 1}), encoding="utf-8")
     assert booklet.main([str(pdf), str(model_dir), str(page_map), "--out", str(tmp_path / "o2")]) == 2
     assert "error:" in capsys.readouterr().err
+
+
+def test_review_guards(tmp_path: pathlib.Path) -> None:
+    model_dir, pdf, page_map = _setup(tmp_path, [4, 5])
+    out = tmp_path / "out"
+    booklet.make_booklet(pdf, model_dir, page_map, out, render_page=fake_render)
+    # a second run into the same folder is refused
+    with pytest.raises(booklet.BookletError):
+        booklet.make_booklet(pdf, model_dir, page_map, out, render_page=fake_render)
+    with pytest.raises(booklet.BookletError):
+        booklet.make_booklet(pdf, model_dir, page_map, tmp_path / "other", dpi=0, render_page=fake_render)
+    # the parts list is part of the hash
+    before = booklet.booklet_sha256(out)
+    (out / "parts.json").write_text("[]\n", encoding="utf-8")
+    assert booklet.booklet_sha256(out) != before
+    # a file name that leaves the folder is refused
+    data = json.loads((out / "booklet.json").read_text(encoding="utf-8"))
+    secret = tmp_path / "secret.txt"
+    secret.write_text("x", encoding="utf-8")
+    data["cover"] = "../secret.txt"
+    (out / "booklet.json").write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(booklet.BookletError):
+        booklet.load_booklet(out)
+    data["cover"] = "cover.png"
+    del data["steps"]
+    (out / "booklet.json").write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(booklet.BookletError):
+        booklet.load_booklet(out)
