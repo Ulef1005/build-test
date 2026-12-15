@@ -436,3 +436,165 @@ def test_step_brick_count_warning(tmp_path, capsys):
     code = prep.main([io_16, "--name", "sixteen", "--out", str(tmp_path / "out16"), "--no-pictures"])
     assert code == 0
     assert capsys.readouterr().err.strip() == "warning: step 1 adds 16 new bricks (more than 15)"
+
+
+@requires_ldraw
+def test_plan_replace(tmp_path, capsys):
+    model_text = "\n".join(
+        [
+            "1 4 10 20 30 0 0 -1 0 1 0 1 0 0 9999B.DAT",
+            "1 1 0 0 0 1 0 0 0 1 0 0 0 1 3005.dat",
+        ]
+    )
+    io_path = _write_io(tmp_path / "replace.io", model_text)
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(
+        json.dumps({"replace": {"9999b": "3001", "3005": "3010"}}),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out"
+    code = prep.main([io_path, "--name", "rep", "--plan", str(plan_path), "--out", str(out_dir), "--no-pictures"])
+    assert code == 0
+
+    steps = _truth_steps(out_dir / "truth.ldr")
+    assert len(steps) == 1
+    assert len(steps[0]) == 2
+    assert steps[0][0].startswith("1 4 10.0000 20.0000 30.0000 0.0000 0.0000 -1.0000 0.0000 1.0000 0.0000 1.0000 0.0000 0.0000 ")
+    assert steps[0][0].endswith(" 3001.dat")
+    assert steps[0][1].startswith("1 1 0.0000 0.0000 0.0000 ")
+    assert steps[0][1].endswith(" 3010.dat")
+
+    task = json.loads((out_dir / "task.json").read_text(encoding="utf-8"))
+    assert [item["part"] for item in task["bricks"]] == ["3001", "3010"]
+
+    bad_plan = tmp_path / "bad_plan.json"
+    bad_plan.write_text(json.dumps({"replace": {"9999b": "8888"}}), encoding="utf-8")
+    bad_out = tmp_path / "bad_out"
+    code = prep.main([io_path, "--name", "badrep", "--plan", str(bad_plan), "--out", str(bad_out), "--no-pictures"])
+    assert code == 2
+    assert "no shape in the library for part 8888" in capsys.readouterr().err
+    assert not (bad_out / "truth.ldr").exists()
+
+
+@requires_ldraw
+def test_plan_steps_regrouping_and_labels(tmp_path):
+    model_text = "\n".join(
+        [
+            "1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat",
+            "1 1 20 0 0 1 0 0 0 1 0 0 0 1 3005.dat",
+            "0 STEP",
+            "1 14 0 -24 0 1 0 0 0 1 0 0 0 1 3010.dat",
+        ]
+    )
+    io_path = _write_io(tmp_path / "regroup.io", model_text)
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(json.dumps({"steps": [[3, 1], [2]]}), encoding="utf-8")
+    out_dir = tmp_path / "out"
+    code = prep.main([io_path, "--name", "regroup", "--plan", str(plan_path), "--out", str(out_dir), "--no-pictures"])
+    assert code == 0
+
+    steps = _truth_steps(out_dir / "truth.ldr")
+    assert len(steps) == 2
+    assert steps[0][0].endswith(" 3010.dat")
+    assert steps[0][1].endswith(" 3001.dat")
+    assert steps[1][0].endswith(" 3005.dat")
+    task = json.loads((out_dir / "task.json").read_text(encoding="utf-8"))
+    assert task["steps"] == 2
+
+    raw_steps = [
+        [
+            ("3001.dat", 4, np.zeros(3), np.eye(3)),
+            ("3005.dat", 1, np.array([20.0, 0.0, 0.0]), np.eye(3)),
+        ],
+        [("3010.dat", 14, np.array([0.0, -24.0, 0.0]), np.eye(3))],
+    ]
+    placed = prep._build_placed_steps(prep._regroup_steps(raw_steps, [[3, 1], [2]]))
+    assert [(item.step, item.label) for item in placed[0]] == [(1, "3010 #1"), (1, "3001 #2")]
+    assert [(item.step, item.label) for item in placed[1]] == [(2, "3005 #3")]
+
+
+@requires_ldraw
+def test_plan_steps_errors(tmp_path, capsys):
+    raw_steps = [
+        [
+            ("3001.dat", 4, np.zeros(3), np.eye(3)),
+            ("3005.dat", 1, np.array([20.0, 0.0, 0.0]), np.eye(3)),
+        ]
+    ]
+    with pytest.raises(prep.PrepError, match="missing.*2"):
+        prep._regroup_steps(raw_steps, [[1]])
+    with pytest.raises(prep.PrepError, match="repeated.*1"):
+        prep._regroup_steps(raw_steps, [[1, 1], [2]])
+    with pytest.raises(prep.PrepError, match="unknown.*3"):
+        prep._regroup_steps(raw_steps, [[1, 2, 3]])
+    with pytest.raises(prep.PrepError, match="unknown.*0"):
+        prep._regroup_steps(raw_steps, [[0, 1, 2]])
+    with pytest.raises(prep.PrepError, match="empty.*2"):
+        prep._regroup_steps(raw_steps, [[1], [], [2]])
+
+    io_path = _write_io(
+        tmp_path / "err.io",
+        "1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat\n1 1 20 0 0 1 0 0 0 1 0 0 0 1 3005.dat\n",
+    )
+    plan_path = tmp_path / "bad_steps.json"
+    out_dir = tmp_path / "out"
+    for bad_steps, expected in (
+        ([[1]], "2"),
+        ([[1, 1], [2]], "1"),
+        ([[1, 2, 9]], "9"),
+        ([[1], [], [2]], "empty"),
+    ):
+        plan_path.write_text(json.dumps({"steps": bad_steps}), encoding="utf-8")
+        code = prep.main([io_path, "--name", "err", "--plan", str(plan_path), "--out", str(out_dir), "--no-pictures"])
+        assert code == 2
+        assert expected in capsys.readouterr().err
+        assert not (out_dir / "truth.ldr").exists()
+
+
+@requires_ldraw
+def test_list_output(tmp_path, capsys):
+    model_text = "\n".join(
+        [
+            "1 4 10.34 -24 -0.01 1 0 0 0 1 0 0 0 1 9999.dat",
+            "1 0 0 0 0 1 0 0 0 1 0 0 0 1 tray",
+            "0 STEP",
+            "1 1 20 0 -5.67 1 0 0 0 1 0 0 0 1 3005.dat",
+            "0 FILE tray",
+            "1 14 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat",
+        ]
+    )
+    io_path = _write_io(tmp_path / "list.io", model_text)
+    code = prep.main([io_path, "--drop", "tray", "--list"])
+    assert code == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "1 9999 c4 step 1 10.3 -24.0 0.0",
+        "2 3005 c1 step 2 20.0 0.0 -5.7",
+    ]
+
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(
+        json.dumps({"replace": {"9999": "3001"}, "steps": [[2], [1]]}),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "unused_out"
+    code = prep.main([io_path, "--drop", "tray", "--plan", str(plan_path), "--out", str(out_dir), "--list"])
+    assert code == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "1 3001 c4 step 1 10.3 -24.0 0.0",
+        "2 3005 c1 step 2 20.0 0.0 -5.7",
+    ]
+    assert not out_dir.exists()
+
+
+def test_plan_unknown_key_rejected(tmp_path):
+    plan = tmp_path / "plan.json"
+    plan.write_text('{"replaces": {"3005": "3004"}}', encoding="utf-8")
+    with pytest.raises(prep.PrepError, match="unknown keys"):
+        prep._load_plan(plan)
+
+
+def test_plan_not_utf8_rejected(tmp_path):
+    plan = tmp_path / "plan.json"
+    plan.write_bytes(b'{"replace": {"\xff": "3004"}}')
+    with pytest.raises(prep.PrepError, match="invalid JSON"):
+        prep._load_plan(plan)

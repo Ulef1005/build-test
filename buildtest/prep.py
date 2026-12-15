@@ -50,6 +50,13 @@ def _part_id(part: str) -> str:
     return part
 
 
+def _norm_part_id(name: str) -> str:
+    norm = name.strip().lower().replace("\\", "/")
+    if norm.endswith(".dat"):
+        norm = norm[:-4]
+    return norm
+
+
 def parse_io(path: str | os.PathLike[str]) -> dict[str, list[str]]:
     """Read model.ldr from a .io zip and return sections keyed by sub-model name."""
     if not os.path.isfile(path):
@@ -183,6 +190,122 @@ def _find_missing_parts(raw_steps: list[list[_RawBrick]]) -> list[str]:
             if not ldraw.has_shape(part):
                 missing.append(part)
     return missing
+
+
+def _load_plan(path: str | os.PathLike[str]) -> tuple[dict[str, str], list | None]:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except OSError as exc:
+        raise PrepError(f"cannot read plan {path}: {exc}") from exc
+    except (ValueError, RecursionError) as exc:
+        raise PrepError(f"invalid JSON in plan {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise PrepError(f"plan must be a JSON object: {path}")
+    unknown = sorted(str(key) for key in data if key not in ("replace", "steps"))
+    if unknown:
+        raise PrepError(f"unknown keys in plan {path}: {', '.join(unknown)}")
+
+    replace_map: dict[str, str] = {}
+    if "replace" in data:
+        raw_replace = data["replace"]
+        if not isinstance(raw_replace, dict):
+            raise PrepError("plan 'replace' must be an object")
+        for old_id, new_id in raw_replace.items():
+            if not isinstance(old_id, str) or not isinstance(new_id, str):
+                raise PrepError("plan 'replace' keys and values must be strings")
+            old_norm = _norm_part_id(old_id)
+            new_norm = _norm_part_id(new_id)
+            if not old_norm or not new_norm:
+                raise PrepError("plan 'replace' part ids cannot be empty")
+            replace_map[old_norm] = ldraw.moved_to(f"{new_norm}.dat")
+
+    steps_plan: list | None = None
+    if "steps" in data:
+        raw_steps = data["steps"]
+        if not isinstance(raw_steps, list):
+            raise PrepError("plan 'steps' must be a list")
+        steps_plan = raw_steps
+
+    return replace_map, steps_plan
+
+
+def _apply_replace(
+    raw_steps: list[list[_RawBrick]],
+    replace_map: dict[str, str],
+) -> list[list[_RawBrick]]:
+    if not replace_map:
+        return raw_steps
+    replaced: list[list[_RawBrick]] = []
+    for step in raw_steps:
+        new_step: list[_RawBrick] = []
+        for part, colour, origin, matrix in step:
+            new_part = replace_map.get(_part_id(part).lower(), part)
+            new_step.append((new_part, colour, origin, matrix))
+        replaced.append(new_step)
+    return replaced
+
+
+def _regroup_steps(
+    raw_steps: list[list[_RawBrick]],
+    steps_plan: list,
+) -> list[list[_RawBrick]]:
+    flat_bricks = [brick for step in raw_steps for brick in step]
+    total = len(flat_bricks)
+    seen: set[int] = set()
+    empty_steps: list[int] = []
+    unknown: list[int] = []
+    repeated: list[int] = []
+
+    regrouped: list[list[_RawBrick]] = []
+    for step_index, step_spec in enumerate(steps_plan, start=1):
+        if not isinstance(step_spec, list):
+            raise PrepError(f"plan step {step_index} must be a list")
+        if not step_spec:
+            empty_steps.append(step_index)
+            continue
+        group: list[_RawBrick] = []
+        for num in step_spec:
+            if not isinstance(num, int) or isinstance(num, bool):
+                raise PrepError(f"invalid brick number in plan step {step_index}: {num!r}")
+            if num < 1 or num > total:
+                unknown.append(num)
+            elif num in seen:
+                repeated.append(num)
+            else:
+                seen.add(num)
+                group.append(flat_bricks[num - 1])
+        regrouped.append(group)
+
+    missing = [n for n in range(1, total + 1) if n not in seen]
+    problems: list[str] = []
+    if empty_steps:
+        problems.append(f"empty step(s): {', '.join(str(i) for i in empty_steps)}")
+    if unknown:
+        problems.append(f"unknown brick number(s): {', '.join(str(n) for n in dict.fromkeys(unknown))}")
+    if repeated:
+        problems.append(f"repeated brick number(s): {', '.join(str(n) for n in dict.fromkeys(repeated))}")
+    if missing:
+        problems.append(f"missing brick number(s): {', '.join(str(n) for n in missing)}")
+    if problems:
+        raise PrepError("; ".join(problems))
+    return regrouped
+
+
+def _format_coord(value: float) -> str:
+    rounded = round(float(value), 1)
+    if rounded == 0.0:
+        rounded = 0.0
+    return f"{rounded:.1f}"
+
+
+def _print_brick_list(raw_steps: list[list[_RawBrick]]) -> None:
+    brick_index = 1
+    for step_number, raw_step in enumerate(raw_steps, start=1):
+        for part, colour, origin, _ in raw_step:
+            coords = " ".join(_format_coord(v) for v in origin)
+            print(f"{brick_index} {_part_id(part)} c{colour} step {step_number} {coords}")
+            brick_index += 1
 
 
 def _build_placed_steps(raw_steps: list[list[_RawBrick]]) -> list[list[physics.Placed]]:
@@ -399,18 +522,29 @@ def _swap_output(tmp_dir: str, out_dir: str, has_pictures: bool) -> None:
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Prepare an .io file for buildtest.")
     parser.add_argument("io_file", help="Path to the Studio .io file.")
-    parser.add_argument("--name", required=True, help="Model name.")
+    parser.add_argument("--name", help="Model name.")
     parser.add_argument("--drop", action="append", default=[], help="Sub-model or part to drop.")
-    parser.add_argument("--out", required=True, help="Output directory.")
+    parser.add_argument("--out", help="Output directory.")
+    parser.add_argument("--plan", help="Path to JSON plan file.")
+    parser.add_argument("--list", action="store_true", help="List bricks and exit.")
     parser.add_argument("--check", action="store_true", help="Run physics check.")
     parser.add_argument("--no-pictures", action="store_true", help="Do not write steps/*.png.")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not args.list:
+        missing = [flag for flag, val in (("--name", args.name), ("--out", args.out)) if val is None]
+        if missing:
+            parser.error(f"the following arguments are required: {', '.join(missing)}")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point for buildtest.prep."""
     args = _parse_args(argv)
     try:
+        replace_map: dict[str, str] = {}
+        steps_plan: list | None = None
+        if args.plan is not None:
+            replace_map, steps_plan = _load_plan(args.plan)
         sections = parse_io(args.io_file)
         drop_set = {_norm_submodel(item) for item in args.drop}
         raw_steps = _flatten_section(
@@ -422,11 +556,17 @@ def main(argv: list[str] | None = None) -> int:
             16,
             set(),
         )
+        raw_steps = _apply_replace(raw_steps, replace_map)
+        if args.list:
+            _print_brick_list(raw_steps)
+            return 0
         missing = _find_missing_parts(raw_steps)
         if missing:
             for part in missing:
                 print(f"no shape in the library for part {_part_id(part)}", file=sys.stderr)
             return 2
+        if steps_plan is not None:
+            raw_steps = _regroup_steps(raw_steps, steps_plan)
         placed_steps = _build_placed_steps(raw_steps)
         task = _build_task(args.name, placed_steps)
     except (PrepError, ldraw.LibraryError) as exc:
