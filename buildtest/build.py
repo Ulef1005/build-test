@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import collections
+import copy
 import dataclasses
 import hashlib
 import io
@@ -75,6 +76,17 @@ RULES_TEXT = (
     "All steps are one conversation: you keep your earlier notes and pictures, and the rules are given only once."
 )
 
+ODD_ANGLES_TEXT = (
+    "Some bricks of this model are tilted, or turned by angles other than quarter turns. "
+    "pitch turns a brick about the x axis in degrees (its +z side goes up); roll turns it about the z axis "
+    "(its +x side goes up). Roll is applied first, then pitch, then yaw. "
+    "The check for overlaps skips tilted bricks and bricks turned by other angles than quarter turns.\n"
+    "For any brick you may give its centre instead of its low corner: add \"at\": \"centre\". "
+    "Then x and z are the centre of the brick's body in studs and y the height of that centre in plates, "
+    "measured as if the brick were not turned: the centre stays in the same place whatever yaw, pitch and roll you give. "
+    "Worked example: part 3622 at x=4.5, z=3.5, y=4.5, yaw=90, \"at\": \"centre\" is the same brick as in the first worked example."
+)
+
 TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
@@ -139,6 +151,23 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
 ]
+
+
+def _rules_text(odd_angles: bool = False) -> str:
+    if odd_angles:
+        return RULES_TEXT + "\n" + ODD_ANGLES_TEXT
+    return RULES_TEXT
+
+
+def _tools_for(odd_angles: bool = False) -> list[dict[str, Any]]:
+    if not odd_angles:
+        return TOOLS
+    tools = copy.deepcopy(TOOLS)
+    for tool in tools:
+        if tool["function"]["name"] == "place_bricks":
+            props = tool["function"]["parameters"]["properties"]["placements"]["items"]["properties"]
+            props["at"] = {"type": "string", "enum": ["corner", "centre"]}
+    return tools
 
 
 class RendererLike(Protocol):
@@ -337,6 +366,7 @@ def _validate_placements(
     total_box: dict[tuple[str, int], int],
     used_counts: dict[tuple[str, int], int],
     start_index: int,
+    odd_angles: bool = False,
 ) -> tuple[list[physics.Placed] | None, list[dict[str, Any]] | None, str | None]:
     if not isinstance(raw_placements, list):
         return None, None, "invalid placements: expected a list of placement objects"
@@ -365,6 +395,13 @@ def _validate_placements(
             return None, None, f"invalid 'pitch' at index {idx}: expected a finite number"
         if not _is_number(roll):
             return None, None, f"invalid 'roll' at index {idx}: expected a finite number"
+        at = "corner"
+        if "at" in item:
+            if not odd_angles:
+                return None, None, f"invalid placement at index {idx}: the field 'at' is not allowed for this model"
+            at = item["at"]
+            if at not in ("corner", "centre"):
+                return None, None, f"invalid 'at' at index {idx}: expected \"corner\" or \"centre\""
         part_file = _ensure_dat(brick_raw)
         if ldraw.part_path(part_file) is None or not ldraw.has_shape(part_file):
             return None, None, f"unknown brick at index {idx}: {brick_raw}"
@@ -388,7 +425,8 @@ def _validate_placements(
         pitch_val = float(pitch)
         roll_val = float(roll)
         try:
-            origin, matrix = ldraw.place(part_file, x, y, z, yaw, pitch_val, roll_val)
+            place_fn = ldraw.place_centre if at == "centre" else ldraw.place
+            origin, matrix = place_fn(part_file, x, y, z, yaw, pitch_val, roll_val)
         except ldraw.LibraryError as exc:
             return None, None, f"cannot place brick {part_id} at index {idx}: {exc}"
         placed_list.append(
@@ -410,6 +448,8 @@ def _validate_placements(
             "y": y,
             "yaw": yaw,
         }
+        if at == "centre":
+            norm_item["at"] = "centre"
         if abs(pitch_val) > 1e-6:
             norm_item["pitch"] = pitch_val
         if abs(roll_val) > 1e-6:
@@ -475,10 +515,11 @@ def _format_step_message(
     build_png_b64: str,
     step_png_b64: str,
     with_rules: bool,
+    odd_angles: bool = False,
 ) -> dict[str, Any]:
     box_json = json.dumps(_box_remaining_list(task_bricks, used_counts), indent=2)
     placed_text = _format_placements_so_far(placements_so_far)
-    rules_part = f"Rules:\n{RULES_TEXT}\n\n" if with_rules else ""
+    rules_part = f"Rules:\n{_rules_text(odd_angles)}\n\n" if with_rules else ""
     intro = (
         f"Model: {model_name}. Step {step} of {total_steps}.\n\n"
         f"{rules_part}"
@@ -673,11 +714,11 @@ def _pictures_sha256(model_dir: pathlib.Path, total_steps: int) -> str:
     return h.hexdigest()
 
 
-def _rules_sha256() -> str:
+def _rules_sha256(odd_angles: bool = False) -> str:
     h = hashlib.sha256()
-    h.update(RULES_TEXT.encode("utf-8"))
+    h.update(_rules_text(odd_angles).encode("utf-8"))
     h.update(b"\0")
-    h.update(json.dumps(TOOLS, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    h.update(json.dumps(_tools_for(odd_angles), sort_keys=True, separators=(",", ":")).encode("utf-8"))
     return h.hexdigest()
 
 
@@ -687,13 +728,14 @@ def _make_run_info(
     llm_name: str,
     client: Client,
     max_cost: float | None,
+    odd_angles: bool = False,
 ) -> dict[str, Any]:
     return {
         "date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "code_version": _code_version(),
         "task_sha256": hashlib.sha256((model_dir / "task.json").read_bytes()).hexdigest(),
         "pictures_sha256": _pictures_sha256(model_dir, total_steps),
-        "rules_sha256": _rules_sha256(),
+        "rules_sha256": _rules_sha256(odd_angles),
         "llm": llm_name,
         "memory": "whole run",
         "limits": {
@@ -802,6 +844,7 @@ def _load_resume_state(
     run_dir: pathlib.Path,
     total_steps: int,
     total_box: dict[tuple[str, int], int],
+    odd_angles: bool = False,
 ) -> dict[str, Any]:
     summary_path = run_dir / "summary.json"
     build_path = run_dir / "build.ldr"
@@ -885,6 +928,7 @@ def _load_resume_state(
             total_box,
             used_counts,
             brick_index,
+            odd_angles,
         )
         if error or placed_list is None or norm_list is None:
             raise BuildError(f"cannot resume step {step_num} from attempts.json: {error}")
@@ -1165,6 +1209,7 @@ def _run_step(
     client: Client,
     renderer: RendererLike,
     max_cost: float | None,
+    odd_angles: bool = False,
 ) -> tuple[list[physics.Placed], list[dict[str, Any]], str | None]:
     build_png_b64 = base64.b64encode(renderer.picture_build(completed_placed_steps)).decode("ascii")
     step_png_b64 = _read_step_image_b64(model_dir, step)
@@ -1179,8 +1224,10 @@ def _run_step(
             build_png_b64,
             step_png_b64,
             with_rules=not messages,
+            odd_angles=odd_angles,
         )
     )
+    tools = _tools_for(odd_angles)
     turns = 0
     look_calls = 0
     place_calls = 0
@@ -1191,7 +1238,7 @@ def _run_step(
         if max_cost is not None and totals["cost"] >= max_cost:
             return current_placed, current_norm, "cost_limit"
         t0 = time.monotonic()
-        reply = client.next_turn(messages, TOOLS)
+        reply = client.next_turn(messages, tools)
         turn_dt = reply.seconds if reply.seconds else (time.monotonic() - t0)
         turns += 1
         totals["cost"] += float(reply.cost)
@@ -1261,6 +1308,7 @@ def _run_step(
                         total_box,
                         used_counts,
                         brick_index,
+                        odd_angles,
                     )
                     placements_refused = error is not None or placed_list is None or norm_list is None
                     if placements_refused:
@@ -1335,14 +1383,15 @@ def run_build(
     llm_slug = llm_name.replace(":", "-").replace("/", "-")
     model_folder = model_path.resolve().name
     run_dir = pathlib.Path(out_root) / model_folder / llm_slug / str(run)
-    run_info = _make_run_info(model_path, total_steps, llm_name, client, max_cost)
+    odd_angles = task.get("odd_angles") is True
+    run_info = _make_run_info(model_path, total_steps, llm_name, client, max_cost, odd_angles)
     messages: list[dict[str, Any]] = []
     step_ends: list[int] = []
     if resume:
         if not run_dir.is_dir():
             raise BuildError(f"no run to resume at {run_dir}")
         _verify_run_info(run_dir, run_info)
-        state = _load_resume_state(run_dir, total_steps, total_box)
+        state = _load_resume_state(run_dir, total_steps, total_box, odd_angles)
         messages, step_ends = _load_conversation(run_dir, state["last_step"])
     else:
         if run_dir.exists():
@@ -1452,6 +1501,7 @@ def run_build(
                 client,
                 active_renderer,
                 max_cost,
+                odd_angles,
             )
             if early_stop is not None:
                 stop_reason = early_stop

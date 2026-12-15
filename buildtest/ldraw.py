@@ -273,6 +273,25 @@ def place(
     return origin, matrix
 
 
+def place_centre(
+    name: str,
+    x: float,
+    y: float,
+    z: float,
+    yaw: float = 0.0,
+    pitch: float = 0.0,
+    roll: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Convert a body-centre placement (studs, plates) to LDraw (origin, matrix)."""
+    pts = contact_points(name)
+    if len(pts) == 0:
+        raise LibraryError(f"Part has no shape: {name}")
+    matrix = rot(yaw, pitch, roll)
+    c0 = (pts.min(axis=0) + pts.max(axis=0)) / 2.0
+    world = np.array([20.0 * x, -8.0 * y, 20.0 * z], dtype=float)
+    return world - matrix @ c0, matrix
+
+
 def unplace(name: str, origin: np.ndarray, matrix: np.ndarray) -> tuple[float, float, float]:
     """Convert LDraw (origin, matrix) back to (x, y, z) in studs and plates."""
     pts = contact_points(name)
