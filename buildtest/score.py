@@ -361,6 +361,17 @@ def _steps_before_first_mistake(truth_bricks: list[Brick], run_bricks: list[Bric
     return completed
 
 
+def _steps_fully_right(
+    truth_bricks: list[Brick], run_bricks: list[Brick], pairs: list[tuple[int, int]]
+) -> dict[str, int]:
+    """Count the steps whose bricks are all right in the whole-build comparison."""
+    right = {j for i, j in pairs if run_bricks[i].colour == truth_bricks[j].colour}
+    steps: dict[int, bool] = {}
+    for j, brick in enumerate(truth_bricks):
+        steps[brick.step] = steps.get(brick.step, True) and j in right
+    return {"right": sum(steps.values()), "of": len(steps)}
+
+
 def _placement_to_bricks(placements: list[dict], step: int) -> tuple[list[Brick], int]:
     bricks: list[Brick] = []
     invalid_count = 0
@@ -678,6 +689,7 @@ def score_build(model_dir: str | os.PathLike[str], run_dir: str | os.PathLike[st
             run_canon,
         ),
         "steps_before_first_mistake": _steps_before_first_mistake(truth_bricks, run_bricks),
+        "steps_fully_right": _steps_fully_right(truth_bricks, run_bricks, tol4_pairs),
         "mistakes": mistakes,
         "corrections": _score_corrections(truth_bricks, run_bricks, attempts_path),
         **run_summary,
@@ -852,6 +864,7 @@ def _run_score(args: argparse.Namespace) -> int:
     if "odd_angles" in summary:
         print(f"odd angles: right {summary['odd_angles']['right']} of {summary['odd_angles']['of']}")
     print(f"steps_before_first_mistake: {summary['steps_before_first_mistake']}")
+    print(f"steps fully right: {summary['steps_fully_right']['right']} of {summary['steps_fully_right']['of']}")
     if summary["finished"] is False:
         print(f"UNFINISHED: stopped after {summary['steps_done']} steps ({summary['stop_reason']})")
     if summary["resumes"] is not None and summary["resumes"] > 0:
