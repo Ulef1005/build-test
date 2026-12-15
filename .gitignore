@@ -4,6 +4,8 @@ node_modules/
 runs/
 models/
 *.io
+*.pdf
+booklets/
 __pycache__/
 .pytest_cache/
 .env*
