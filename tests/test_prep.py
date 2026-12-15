@@ -584,3 +584,17 @@ def test_list_output(tmp_path, capsys):
         "2 3005 c1 step 2 20.0 0.0 -5.7",
     ]
     assert not out_dir.exists()
+
+
+def test_plan_unknown_key_rejected(tmp_path):
+    plan = tmp_path / "plan.json"
+    plan.write_text('{"replaces": {"3005": "3004"}}', encoding="utf-8")
+    with pytest.raises(prep.PrepError, match="unknown keys"):
+        prep._load_plan(plan)
+
+
+def test_plan_not_utf8_rejected(tmp_path):
+    plan = tmp_path / "plan.json"
+    plan.write_bytes(b'{"replace": {"\xff": "3004"}}')
+    with pytest.raises(prep.PrepError, match="invalid JSON"):
+        prep._load_plan(plan)

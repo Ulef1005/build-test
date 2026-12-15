@@ -198,10 +198,13 @@ def _load_plan(path: str | os.PathLike[str]) -> tuple[dict[str, str], list | Non
             data = json.load(handle)
     except OSError as exc:
         raise PrepError(f"cannot read plan {path}: {exc}") from exc
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise PrepError(f"invalid JSON in plan {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise PrepError(f"plan must be a JSON object: {path}")
+    unknown = sorted(str(key) for key in data if key not in ("replace", "steps"))
+    if unknown:
+        raise PrepError(f"unknown keys in plan {path}: {', '.join(unknown)}")
 
     replace_map: dict[str, str] = {}
     if "replace" in data:
@@ -215,7 +218,7 @@ def _load_plan(path: str | os.PathLike[str]) -> tuple[dict[str, str], list | Non
             new_norm = _norm_part_id(new_id)
             if not old_norm or not new_norm:
                 raise PrepError("plan 'replace' part ids cannot be empty")
-            replace_map[old_norm] = f"{new_norm}.dat"
+            replace_map[old_norm] = ldraw.moved_to(f"{new_norm}.dat")
 
     steps_plan: list | None = None
     if "steps" in data:
