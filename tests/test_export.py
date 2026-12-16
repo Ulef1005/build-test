@@ -1,0 +1,333 @@
+import json
+import pathlib
+
+import numpy as np
+import pytest
+
+from buildtest import booklet
+from buildtest import export
+from buildtest import ldraw
+from buildtest import render
+from buildtest import score
+
+EXPECTED_RUN_KEY_ORDER = [
+    "schema",
+    "run_id",
+    "model_name",
+    "provider",
+    "model_id",
+    "effort",
+    "harness_version",
+    "scorer_commit",
+    "run_date",
+    "build_id",
+    "pieces_total",
+    "fully_right",
+    "place_any_colour",
+    "joints_right",
+    "joints_total",
+    "steps_total",
+    "steps_before_first_mistake",
+    "steps_fully_right",
+    "first_mistake_step",
+    "cells",
+    "verdict",
+    "left_out",
+    "duration_s",
+    "cost",
+    "price_basis",
+    "tokens_in",
+    "tokens_out",
+    "status",
+]
+
+
+def _box_dat(title: str, hx: float, hy: float, hz: float) -> str:
+    lines = [
+        f"0 {title}",
+        f"4 16 {-hx} 0 {-hz} {hx} 0 {-hz} {hx} {hy} {-hz} {-hx} {hy} {-hz}",
+        f"4 16 {-hx} 0 {hz} {hx} 0 {hz} {hx} {hy} {hz} {-hx} {hy} {hz}",
+        f"4 16 {-hx} 0 {-hz} {-hx} 0 {hz} {-hx} {hy} {hz} {-hx} {hy} {-hz}",
+        f"4 16 {hx} 0 {-hz} {hx} 0 {hz} {hx} {hy} {hz} {hx} {hy} {-hz}",
+        f"4 16 {-hx} 0 {-hz} {hx} 0 {-hz} {hx} 0 {hz} {-hx} 0 {hz}",
+        f"4 16 {-hx} {hy} {-hz} {hx} {hy} {-hz} {hx} {hy} {hz} {-hx} {hy} {hz}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _make_ldraw_lib(root: pathlib.Path) -> pathlib.Path:
+    lib = root / "ldraw"
+    (lib / "parts").mkdir(parents=True)
+    (lib / "p").mkdir(parents=True)
+    (lib / "LDConfig.ldr").write_text("0 !COLOUR Red CODE 4 VALUE #C91A09 EDGE #333333\n", encoding="utf-8")
+    (lib / "parts" / "testbox2x4.dat").write_text(_box_dat("Test Brick 2x4", 40.0, 24.0, 20.0), encoding="utf-8")
+    (lib / "parts" / "testbox1x1.dat").write_text(_box_dat("Test Brick 1x1", 10.0, 24.0, 10.0), encoding="utf-8")
+    return lib
+
+
+def _ldr_line(colour: int, origin: np.ndarray, matrix: np.ndarray, part: str) -> str:
+    coords = [render._format_num(v) for v in origin]
+    mat_vals = [render._format_num(v) for v in matrix.reshape(-1)]
+    return f"1 {colour} " + " ".join(coords + mat_vals) + f" {part}"
+
+
+def _build_synthetic_truth(model_dir: pathlib.Path) -> pathlib.Path:
+    model_dir.mkdir(parents=True, exist_ok=True)
+    ident = np.eye(3, dtype=float)
+    truth_text = "\n".join(
+        [
+            "0 synthetic truth",
+            _ldr_line(4, np.array([0.0, 0.0, 0.0]), ident, "testbox2x4.dat"),
+            _ldr_line(1, np.array([60.0, 0.0, 0.0]), ident, "testbox1x1.dat"),
+            "0 STEP",
+            _ldr_line(14, np.array([0.0, -24.0, 0.0]), ident, "testbox2x4.dat"),
+            _ldr_line(2, np.array([0.0, 0.0, 60.0]), ident, "testbox1x1.dat"),
+            "",
+        ]
+    )
+    (model_dir / "truth.ldr").write_text(truth_text, encoding="utf-8")
+    (model_dir / "task.json").write_text(json.dumps({"name": "Tiny Build", "steps": 2, "bricks": []}), encoding="utf-8")
+    return model_dir
+
+
+def _write_run_dir(
+    model_dir: pathlib.Path,
+    run_dir: pathlib.Path,
+    build_ldr_text: str,
+    stop_reason: str = "done",
+    seconds: float | int = 0,
+    cost: float = 0.25,
+    tokens_in: int = 1000,
+    tokens_out: int = 200,
+) -> None:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "build.ldr").write_text(build_ldr_text, encoding="utf-8")
+    summary = {
+        "stop_reason": stop_reason,
+        "steps_done": 2 if stop_reason == "done" else 1,
+        "resumes": 0,
+    }
+    (run_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    run_info = {
+        "date": "2026-12-16T12:00:00Z",
+        "mode": "one-answer",
+        "llm": "openrouter:fable-5-2",
+        "meta": {
+            "tokens_in": tokens_in,
+            "tokens_out": tokens_out,
+            "tokens_cached": 0,
+            "tokens_cache_written": 0,
+            "cost": cost,
+            "seconds": seconds,
+        },
+    }
+    (run_dir / "run.json").write_text(json.dumps(run_info, indent=2) + "\n", encoding="utf-8")
+    score.score_build(model_dir, run_dir)
+
+
+def _mixed_run_ldr(turn_deg: float = 0.0, offset: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> str:
+    rot = ldraw.Ry(turn_deg)
+    shift = np.array(offset, dtype=float)
+    specs = [
+        (4, np.array([0.0, 0.0, 0.0]), "testbox2x4.dat"),
+        (7, np.array([60.0, 0.0, 0.0]), "testbox1x1.dat"),
+        (20, np.array([20.0, -24.0, 0.0]), "testbox2x4.dat"),
+    ]
+    lines = ["0 synthetic build"]
+    lines.append(_ldr_line(specs[0][0], rot @ specs[0][1] + shift, rot, specs[0][2]))
+    lines.append(_ldr_line(specs[1][0], rot @ specs[1][1] + shift, rot, specs[1][2]))
+    lines.append("0 STEP")
+    lines.append(_ldr_line(specs[2][0], rot @ specs[2][1] + shift, rot, specs[2][2]))
+    return "\n".join(lines) + "\n"
+
+
+def _perfect_run_ldr() -> str:
+    ident = np.eye(3, dtype=float)
+    return "\n".join(
+        [
+            "0 perfect build",
+            _ldr_line(4, np.array([0.0, 0.0, 0.0]), ident, "testbox2x4.dat"),
+            _ldr_line(1, np.array([60.0, 0.0, 0.0]), ident, "testbox1x1.dat"),
+            "0 STEP",
+            _ldr_line(14, np.array([0.0, -24.0, 0.0]), ident, "testbox2x4.dat"),
+            _ldr_line(2, np.array([0.0, 0.0, 60.0]), ident, "testbox1x1.dat"),
+            "",
+        ]
+    )
+
+
+def test_export_synthetic_runs_and_moved_ldr(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lib = _make_ldraw_lib(tmp_path)
+    monkeypatch.setenv("LDRAW_DIR", str(lib))
+    model_dir = _build_synthetic_truth(tmp_path / "prepared" / "tiny-1")
+
+    run1_dir = tmp_path / "runs" / "fable" / "1"
+    run2_dir = tmp_path / "runs" / "fable" / "2"
+    run3_dir = tmp_path / "runs" / "oracle" / "1"
+    _write_run_dir(model_dir, run1_dir, _mixed_run_ldr(), seconds=0, cost=0.12)
+    _write_run_dir(
+        model_dir,
+        run2_dir,
+        _mixed_run_ldr(turn_deg=90.0, offset=(100.0, -40.0, 200.0)),
+        seconds=14.5,
+        cost=0.34,
+    )
+    _write_run_dir(model_dir, run3_dir, _perfect_run_ldr(), seconds=0, cost=0.50)
+
+    builds_toml = tmp_path / "builds.toml"
+    builds_toml.write_text(
+        f'''[[build]]
+build_id = "tiny-1"
+name = "Tiny Build"
+model_dir = "{model_dir}"
+designer = "Tester"
+licence = "CC BY 4.0"
+licence_checked = true
+
+[[build.run]]
+model_id = "fable-5-2"
+model_name = "Fable 5.2"
+provider = "Anthropic"
+effort = "high"
+n = 1
+dir = "{run1_dir}"
+run_date = "2026-12-16"
+
+[[build.run]]
+model_id = "fable-5-2"
+model_name = "Fable 5.2"
+provider = "Anthropic"
+effort = "high"
+n = 2
+dir = "{run2_dir}"
+run_date = "2026-12-16"
+price_basis = "standard"
+
+[[build.run]]
+model_id = "oracle-1"
+model_name = "Oracle 1"
+provider = "Mock"
+effort = "low"
+n = 1
+dir = "{run3_dir}"
+run_date = "2026-12-16"
+''',
+        encoding="utf-8",
+    )
+
+    drop_dir = tmp_path / "drop"
+    assert export.main(["--out", str(drop_dir), "--builds", str(builds_toml)]) == 0
+
+    builds_json = json.loads((drop_dir / "builds.json").read_text(encoding="utf-8"))
+    assert builds_json["schema"] == 1
+    assert len(builds_json["builds"]) == 1
+    b0 = builds_json["builds"][0]
+    assert b0["build_id"] == "tiny-1"
+    assert b0["pieces"] == 4
+    assert b0["steps"] == 2
+    assert b0["designer"] == "Tester"
+    assert "picture" not in b0
+    assert "sample" not in b0
+    assert (drop_dir / "models" / "tiny-1.ldr").read_bytes() == (model_dir / "truth.ldr").read_bytes()
+
+    truth_bricks = score.load_ldr(model_dir / "truth.ldr")
+    for suffix, expected_basis, expected_duration in (("1", "batch", None), ("2", "standard", 14.5)):
+        run_id = f"fable-5-2-tiny-1-{suffix}"
+        run_json = json.loads((drop_dir / "runs" / f"{run_id}.json").read_text(encoding="utf-8"))
+        assert list(run_json.keys()) == EXPECTED_RUN_KEY_ORDER
+        assert run_json["cells"] == "FCXX"
+        assert run_json["verdict"] == "FCX"
+        assert run_json["left_out"] == [3]
+        assert run_json["first_mistake_step"] == 1
+        assert run_json["duration_s"] == expected_duration
+        assert run_json["cost"] == {"kind": "usd", "usd": 0.12 if suffix == "1" else 0.34}
+        assert run_json["price_basis"] == expected_basis
+        assert run_json["status"] == "ok"
+        assert "processing" not in run_json
+
+        moved_text = (drop_dir / "models" / f"{run_id}.ldr").read_text(encoding="utf-8")
+        lines = moved_text.splitlines()
+        assert lines[0] == "0 AI-built model (as scored, after best-fit move)"
+        assert all("STEP" not in line for line in lines)
+        assert len(lines) == 4
+        reloaded = score.load_ldr(drop_dir / "models" / f"{run_id}.ldr")
+        assert len(reloaded) == 3
+        res = score.score_run(truth_bricks, reloaded, 4.0, transform=(0, np.zeros(3, dtype=float)))
+        assert res["right"] == run_json["fully_right"]["4"]
+        assert res["right_place"] == run_json["place_any_colour"]["4"]
+
+    perfect_json = json.loads((drop_dir / "runs" / "oracle-1-tiny-1-1.json").read_text(encoding="utf-8"))
+    assert list(perfect_json.keys()) == EXPECTED_RUN_KEY_ORDER
+    assert perfect_json["steps_before_first_mistake"] == perfect_json["steps_total"] == 2
+    assert perfect_json["first_mistake_step"] is None
+    assert perfect_json["cells"] == "FFFF"
+    assert perfect_json["verdict"] == "FFFF"
+    assert perfect_json["left_out"] == []
+
+
+def test_export_refusals(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lib = _make_ldraw_lib(tmp_path)
+    monkeypatch.setenv("LDRAW_DIR", str(lib))
+    model_dir = _build_synthetic_truth(tmp_path / "prepared" / "tiny-1")
+
+    def _make_manifest(run_dir: pathlib.Path) -> pathlib.Path:
+        manifest = tmp_path / f"builds-{run_dir.name}.toml"
+        manifest.write_text(
+            f'''[[build]]
+build_id = "tiny-1"
+name = "Tiny Build"
+model_dir = "{model_dir}"
+
+[[build.run]]
+model_id = "fable-5-2"
+model_name = "Fable 5.2"
+provider = "Anthropic"
+effort = "high"
+n = 1
+dir = "{run_dir}"
+run_date = "2026-12-16"
+''',
+            encoding="utf-8",
+        )
+        return manifest
+
+    good_run = tmp_path / "runs" / "good"
+    _write_run_dir(model_dir, good_run, _mixed_run_ldr())
+    good_manifest = _make_manifest(good_run)
+    inside_repo = booklet.REPO_ROOT / "drop-inside-repo-test"
+    with pytest.raises(export.ExportError):
+        export.export_builds(good_manifest, inside_repo)
+    assert export.main(["--out", str(inside_repo), "--builds", str(good_manifest)]) == 2
+
+    missing_score_run = tmp_path / "runs" / "missing_score"
+    _write_run_dir(model_dir, missing_score_run, _mixed_run_ldr())
+    (missing_score_run / "score.json").unlink()
+    with pytest.raises(export.ExportError):
+        export.export_builds(_make_manifest(missing_score_run), tmp_path / "drop-missing-score")
+
+    missing_build_run = tmp_path / "runs" / "missing_build"
+    _write_run_dir(model_dir, missing_build_run, _mixed_run_ldr())
+    (missing_build_run / "build.ldr").unlink()
+    with pytest.raises(export.ExportError):
+        export.export_builds(_make_manifest(missing_build_run), tmp_path / "drop-missing-build")
+
+    unfinished_run = tmp_path / "runs" / "unfinished"
+    _write_run_dir(model_dir, unfinished_run, _mixed_run_ldr(), stop_reason="no_answer")
+    with pytest.raises(export.ExportError):
+        export.export_builds(_make_manifest(unfinished_run), tmp_path / "drop-unfinished")
+
+    mismatch_score_run = tmp_path / "runs" / "mismatch_score"
+    _write_run_dir(model_dir, mismatch_score_run, _mixed_run_ldr())
+    score_data = json.loads((mismatch_score_run / "score.json").read_text(encoding="utf-8"))
+    score_data["by_tolerance"]["4"]["right"] = 99
+    (mismatch_score_run / "score.json").write_text(json.dumps(score_data, indent=2), encoding="utf-8")
+    with pytest.raises(export.ExportError):
+        export.export_builds(_make_manifest(mismatch_score_run), tmp_path / "drop-mismatch-score")
+
+    mismatch_placed_run = tmp_path / "runs" / "mismatch_placed"
+    _write_run_dir(model_dir, mismatch_placed_run, _mixed_run_ldr())
+    placed_data = json.loads((mismatch_placed_run / "score.json").read_text(encoding="utf-8"))
+    placed_data["placed"] = 99
+    (mismatch_placed_run / "score.json").write_text(json.dumps(placed_data, indent=2), encoding="utf-8")
+    with pytest.raises(export.ExportError):
+        export.export_builds(_make_manifest(mismatch_placed_run), tmp_path / "drop-mismatch-placed")

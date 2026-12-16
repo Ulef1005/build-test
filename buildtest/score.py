@@ -294,13 +294,13 @@ def _mistake_entry(kind: str, step: int, part: str, colour: int) -> dict:
     }
 
 
-def _classify_mistakes(
+def _analyze_mistakes(
     truth_bricks: list[Brick],
     run_bricks: list[Brick],
     pairs_tol4: list[tuple[int, int]],
     turn: int,
     shift: np.ndarray,
-) -> list[dict]:
+) -> tuple[list[dict], list[int]]:
     truth_centres = [centre(brick) for brick in truth_bricks]
     run_centres = [centre(brick) for brick in run_bricks]
     truth_canon = [canonical(brick.part) for brick in truth_bricks]
@@ -340,10 +340,35 @@ def _classify_mistakes(
         else:
             kind = "wrong place"
         mistakes.append(_mistake_entry(kind, run_brick.step, run_brick.part, run_brick.colour))
+    missing: list[int] = []
     for j, truth_brick in enumerate(truth_bricks):
         if j not in used_truth:
+            missing.append(j)
             mistakes.append(_mistake_entry("missing", truth_brick.step, truth_brick.part, truth_brick.colour))
+    return mistakes, missing
+
+
+def _classify_mistakes(
+    truth_bricks: list[Brick],
+    run_bricks: list[Brick],
+    pairs_tol4: list[tuple[int, int]],
+    turn: int,
+    shift: np.ndarray,
+) -> list[dict]:
+    mistakes, _ = _analyze_mistakes(truth_bricks, run_bricks, pairs_tol4, turn, shift)
     return mistakes
+
+
+def missing_truth_indices(
+    truth_bricks: list[Brick],
+    run_bricks: list[Brick],
+    pairs_tol4: list[tuple[int, int]],
+    turn: int,
+    shift: np.ndarray,
+) -> list[int]:
+    """Return 0-based truth indices of bricks missing from the run."""
+    _, missing = _analyze_mistakes(truth_bricks, run_bricks, pairs_tol4, turn, shift)
+    return missing
 
 
 def _steps_before_first_mistake(truth_bricks: list[Brick], run_bricks: list[Brick]) -> int:
