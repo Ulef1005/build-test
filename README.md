@@ -95,6 +95,18 @@ Tests (tests that need Chrome, the library or private models skip when they are 
   the AI model differ.
 - score: `score.json` in the run folder.
 
+## Export
+
+Export finished one-answer runs into a drop folder outside the repository:
+
+    .venv/bin/python -m buildtest.export --out <DROP> --builds <BUILDS.toml>
+
+`BUILDS.toml` lists `[[build]]` entries (`build_id`, `name`, `model_dir`, and build metadata) and nested `[[build.run]]` entries (`model_id`, `model_name`, `provider`, `effort`, `n`, `dir`, `run_date`, and optional `price_basis` defaulting to `"batch"`). Outputs:
+
+- `DROP/builds.json` and `DROP/models/<build_id>.ldr` (copy of `truth.ldr`).
+- `DROP/runs/<run_id>.json` (`cells`, `verdict`, `left_out`, `cost` in USD, `price_basis`, `tokens_in`, `tokens_out`, `status`).
+- `DROP/models/<run_id>.ldr`: the run's `build.ldr` after the best-fit move, without `0 STEP` lines.
+
 ## Credits
 
 Part shapes come from the [LDraw](https://www.ldraw.org/) parts library (CC BY 4.0).
