@@ -70,6 +70,12 @@ Run the builder with the paid client (calls a paid service; `--max-cost` is requ
 
     .venv/bin/python -m buildtest.build <DIR> --llm openrouter:<MODEL_ID> --max-cost <USD> --run 1 --out <RUNS>
 
+Run the batch caller (Anthropic Message Batches, calls a paid service; needs the batch extra and ANTHROPIC_API_KEY):
+
+    .venv/bin/python -m buildtest.anthropic_batch submit <DIR> <BOOKLET_DIR> --model <MODEL_ID> --effort <EFFORT> --runs <N> --max-cost <USD> --state-dir <STATE_DIR>
+    .venv/bin/python -m buildtest.anthropic_batch status <STATE_DIR>
+    .venv/bin/python -m buildtest.anthropic_batch collect <DIR> <BOOKLET_DIR> <STATE_DIR> --out <RUNS>
+
 Make a mock script from the truth (`oracle` or `random`):
 
     .venv/bin/python -m buildtest.score --make-script <DIR> --kind oracle --seed 0 --out <FILE.json>
