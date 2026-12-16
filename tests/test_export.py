@@ -1,5 +1,8 @@
 import json
+import os
 import pathlib
+import stat
+import sys
 
 import numpy as np
 import pytest
@@ -40,6 +43,20 @@ EXPECTED_RUN_KEY_ORDER = [
     "tokens_out",
     "status",
 ]
+
+
+def _fake_git(dirty: bool):
+    def fake(args: list[str]) -> str:
+        if args[0] == "status":
+            return " M buildtest/score.py\n" if dirty else ""
+        return "abc1234\n"
+
+    return fake
+
+
+@pytest.fixture(autouse=True)
+def _clean_git(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(export, "_git_output", _fake_git(False))
 
 
 def _box_dat(title: str, hx: float, hy: float, hz: float) -> str:
@@ -192,6 +209,7 @@ effort = "high"
 n = 1
 dir = "{run1_dir}"
 run_date = "2026-12-16"
+price_basis = "batch"
 
 [[build.run]]
 model_id = "fable-5-2"
@@ -201,7 +219,7 @@ effort = "high"
 n = 2
 dir = "{run2_dir}"
 run_date = "2026-12-16"
-price_basis = "standard"
+price_basis = "list"
 
 [[build.run]]
 model_id = "oracle-1"
@@ -211,6 +229,7 @@ effort = "low"
 n = 1
 dir = "{run3_dir}"
 run_date = "2026-12-16"
+price_basis = "batch"
 ''',
         encoding="utf-8",
     )
@@ -231,7 +250,7 @@ run_date = "2026-12-16"
     assert (drop_dir / "models" / "tiny-1.ldr").read_bytes() == (model_dir / "truth.ldr").read_bytes()
 
     truth_bricks = score.load_ldr(model_dir / "truth.ldr")
-    for suffix, expected_basis, expected_duration in (("1", "batch", None), ("2", "standard", 14.5)):
+    for suffix, expected_basis, expected_duration in (("1", "batch", None), ("2", "list", 14.5)):
         run_id = f"fable-5-2-tiny-1-{suffix}"
         run_json = json.loads((drop_dir / "runs" / f"{run_id}.json").read_text(encoding="utf-8"))
         assert list(run_json.keys()) == EXPECTED_RUN_KEY_ORDER
@@ -286,6 +305,7 @@ effort = "high"
 n = 1
 dir = "{run_dir}"
 run_date = "2026-12-16"
+price_basis = "batch"
 ''',
             encoding="utf-8",
         )
@@ -331,3 +351,224 @@ run_date = "2026-12-16"
     (mismatch_placed_run / "score.json").write_text(json.dumps(placed_data, indent=2), encoding="utf-8")
     with pytest.raises(export.ExportError):
         export.export_builds(_make_manifest(mismatch_placed_run), tmp_path / "drop-mismatch-placed")
+
+
+def _setup_good_run(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> tuple[pathlib.Path, pathlib.Path]:
+    lib = _make_ldraw_lib(tmp_path)
+    monkeypatch.setenv("LDRAW_DIR", str(lib))
+    model_dir = _build_synthetic_truth(tmp_path / "prepared" / "tiny-1")
+    run_dir = tmp_path / "runs" / "good"
+    _write_run_dir(model_dir, run_dir, _mixed_run_ldr())
+    return model_dir, run_dir
+
+
+def _run_block(model_id: str, n: int, run_dir: pathlib.Path, extra: str = 'price_basis = "batch"') -> str:
+    return f'''
+[[build.run]]
+model_id = "{model_id}"
+model_name = "Some Model"
+provider = "Mock"
+effort = "high"
+n = {n}
+dir = "{run_dir}"
+run_date = "2026-12-16"
+{extra}
+'''
+
+
+def _build_block(build_id: str, model_dir: pathlib.Path, run_blocks: list[str], extra: str = "") -> str:
+    head = f'''
+[[build]]
+build_id = "{build_id}"
+name = "Tiny Build"
+model_dir = "{model_dir}"
+{extra}
+'''
+    return head + "".join(run_blocks)
+
+
+def _write_manifest(tmp_path: pathlib.Path, text: str) -> pathlib.Path:
+    manifest = tmp_path / "manifest.toml"
+    manifest.write_text(text, encoding="utf-8")
+    return manifest
+
+
+def test_duplicate_ids_refused_before_any_write(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    model_dir, run_dir = _setup_good_run(tmp_path, monkeypatch)
+    drop = tmp_path / "drop"
+
+    same_run = _write_manifest(
+        tmp_path,
+        _build_block("tiny-1", model_dir, [_run_block("m-a", 1, run_dir), _run_block("m-a", 1, run_dir)]),
+    )
+    with pytest.raises(export.ExportError, match="m-a-tiny-1-1"):
+        export.export_builds(same_run, drop)
+    assert not drop.exists()
+
+    same_build = _write_manifest(
+        tmp_path,
+        _build_block("tiny-1", model_dir, []) + _build_block("tiny-1", model_dir, []),
+    )
+    with pytest.raises(export.ExportError, match="duplicate build_id tiny-1"):
+        export.export_builds(same_build, drop)
+    assert not drop.exists()
+
+    run_equals_build = _write_manifest(
+        tmp_path,
+        _build_block("tiny-1", model_dir, [_run_block("m-a", 1, run_dir)]) + _build_block("m-a-tiny-1-1", model_dir, []),
+    )
+    with pytest.raises(export.ExportError, match="m-a-tiny-1-1"):
+        export.export_builds(run_equals_build, drop)
+    assert not drop.exists()
+
+
+def test_out_must_be_empty_or_missing(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    model_dir, run_dir = _setup_good_run(tmp_path, monkeypatch)
+    manifest = _write_manifest(tmp_path, _build_block("tiny-1", model_dir, [_run_block("m-a", 1, run_dir)]))
+
+    full = tmp_path / "full-drop"
+    full.mkdir()
+    (full / "old.txt").write_text("old", encoding="utf-8")
+    with pytest.raises(export.ExportError, match="full-drop"):
+        export.export_builds(manifest, full)
+    assert [p.name for p in full.iterdir()] == ["old.txt"]
+
+    empty = tmp_path / "empty-drop"
+    empty.mkdir()
+    export.export_builds(manifest, empty)
+    assert (empty / "builds.json").is_file()
+
+    missing = tmp_path / "missing-drop"
+    export.export_builds(manifest, missing)
+    assert (missing / "builds.json").is_file()
+
+
+def test_metadata_types_refused(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    model_dir, run_dir = _setup_good_run(tmp_path, monkeypatch)
+    drop = tmp_path / "drop"
+    run_block = _run_block("m-a", 1, run_dir)
+
+    bad_builds = {
+        "licence_checked": "licence_checked = 2026-12-16",
+        "designer": "designer = [1, 2]",
+        "source": "source = { a = 1 }",
+    }
+    for key, line in bad_builds.items():
+        manifest = _write_manifest(tmp_path, _build_block("tiny-1", model_dir, [run_block], line))
+        with pytest.raises(export.ExportError, match=f"tiny-1.*{key}"):
+            export.export_builds(manifest, drop)
+        assert not drop.exists()
+
+    bad_run = _write_manifest(
+        tmp_path,
+        _build_block("tiny-1", model_dir, [_run_block("m-a", 1, run_dir, 'price_basis = "batch"\nstamp = 2026-12-16T10:00:00')]),
+    )
+    with pytest.raises(export.ExportError, match="stamp"):
+        export.export_builds(bad_run, drop)
+    assert not drop.exists()
+
+
+def test_non_finite_numbers_refused(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    model_dir, run_dir = _setup_good_run(tmp_path, monkeypatch)
+    drop = tmp_path / "drop"
+
+    shift_run = tmp_path / "runs" / "nan-shift"
+    _write_run_dir(model_dir, shift_run, _mixed_run_ldr())
+    score_path = shift_run / "score.json"
+    score_data = json.loads(score_path.read_text(encoding="utf-8"))
+    score_data["shift"] = [float("nan"), 0.0, 0.0]
+    score_path.write_text(json.dumps(score_data), encoding="utf-8")
+    manifest = _write_manifest(tmp_path, _build_block("tiny-1", model_dir, [_run_block("m-a", 1, shift_run)]))
+    with pytest.raises(export.ExportError, match="shift"):
+        export.export_builds(manifest, drop)
+    assert not drop.exists()
+
+    cost_run = tmp_path / "runs" / "nan-cost"
+    _write_run_dir(model_dir, cost_run, _mixed_run_ldr(), cost=float("nan"))
+    manifest = _write_manifest(tmp_path, _build_block("tiny-1", model_dir, [_run_block("m-a", 1, cost_run)]))
+    with pytest.raises(export.ExportError, match="cost"):
+        export.export_builds(manifest, drop)
+    assert not drop.exists()
+
+    manifest = _write_manifest(
+        tmp_path,
+        _build_block("tiny-1", model_dir, [_run_block("m-a", 1, run_dir)], "random_baseline = nan"),
+    )
+    with pytest.raises(export.ExportError, match="random_baseline"):
+        export.export_builds(manifest, drop)
+    assert not drop.exists()
+
+    target = tmp_path / "guard.json"
+    with pytest.raises(export.ExportError):
+        export._atomic_write_json(target, {"value": float("nan")})
+    assert not target.exists()
+
+
+def test_price_basis_has_no_default(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    model_dir, run_dir = _setup_good_run(tmp_path, monkeypatch)
+    drop = tmp_path / "drop"
+    for extra in ("", 'price_basis = "standard"'):
+        manifest = _write_manifest(tmp_path, _build_block("tiny-1", model_dir, [_run_block("m-a", 1, run_dir, extra)]))
+        with pytest.raises(export.ExportError, match="tiny-1 run entry 1"):
+            export.export_builds(manifest, drop)
+        assert not drop.exists()
+
+
+def test_dirty_tree_refused_unless_allowed(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    model_dir, run_dir = _setup_good_run(tmp_path, monkeypatch)
+    manifest = _write_manifest(tmp_path, _build_block("tiny-1", model_dir, [_run_block("m-a", 1, run_dir)]))
+    monkeypatch.setattr(export, "_git_output", _fake_git(True))
+
+    drop = tmp_path / "drop"
+    with pytest.raises(export.ExportError, match="uncommitted"):
+        export.export_builds(manifest, drop)
+    assert not drop.exists()
+
+    assert export.main(["--out", str(drop), "--builds", str(manifest), "--allow-dirty"]) == 0
+    run_json = json.loads((drop / "runs" / "m-a-tiny-1-1.json").read_text(encoding="utf-8"))
+    assert run_json["scorer_commit"] == "abc1234+dirty"
+
+
+def test_run_mode_must_be_one_answer(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    model_dir, run_dir = _setup_good_run(tmp_path, monkeypatch)
+    run_json_path = run_dir / "run.json"
+    run_info = json.loads(run_json_path.read_text(encoding="utf-8"))
+    run_info["mode"] = "build"
+    run_json_path.write_text(json.dumps(run_info), encoding="utf-8")
+    manifest = _write_manifest(tmp_path, _build_block("tiny-1", model_dir, [_run_block("m-a", 1, run_dir)]))
+    drop = tmp_path / "drop"
+    with pytest.raises(export.ExportError, match="run.json"):
+        export.export_builds(manifest, drop)
+    assert not drop.exists()
+
+
+def test_truth_with_zero_bricks_refused(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    model_dir, run_dir = _setup_good_run(tmp_path, monkeypatch)
+    (model_dir / "truth.ldr").write_text("0 nothing here\n", encoding="utf-8")
+    manifest = _write_manifest(tmp_path, _build_block("tiny-1", model_dir, []))
+    drop = tmp_path / "drop"
+    with pytest.raises(export.ExportError, match="tiny-1"):
+        export.export_builds(manifest, drop)
+    assert not drop.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits are not meaningful on Windows")
+def test_drop_permissions(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    model_dir, run_dir = _setup_good_run(tmp_path, monkeypatch)
+    manifest = _write_manifest(tmp_path, _build_block("tiny-1", model_dir, [_run_block("m-a", 1, run_dir)]))
+    drop = tmp_path / "drop"
+    old_umask = os.umask(0o077)
+    try:
+        export.export_builds(manifest, drop)
+    finally:
+        os.umask(old_umask)
+    assert stat.S_IMODE(drop.stat().st_mode) == 0o755
+    file_count = 0
+    for path in drop.rglob("*"):
+        mode = stat.S_IMODE(path.stat().st_mode)
+        if path.is_dir():
+            assert mode == 0o755, path
+        else:
+            assert mode == 0o644, path
+            file_count += 1
+    assert file_count == 4

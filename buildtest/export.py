@@ -11,12 +11,17 @@ Rule for ``left_out``:
     not selected as the nearest same-part candidate within 40 LDU of any
     unpaired run brick (computed via ``score.missing_truth_indices``, matching
     the ``missing`` entries of ``score._classify_mistakes``).
+
+Order of work:
+    The whole manifest and every run directory are read and validated first.
+    Files are written only after that pass succeeded, and ``builds.json`` last.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import pathlib
 import subprocess
@@ -44,6 +49,10 @@ _BUILD_META_KEYS = (
     "random_baseline",
 )
 _TOLERANCE_KEYS = ("4", "8", "20")
+_PRICE_BASES = ("batch", "list")
+_RUN_MODE = "one-answer"
+_FILE_MODE = 0o644
+_DIR_MODE = 0o755
 _MOVED_HEADER = "0 AI-built model (as scored, after best-fit move)"
 
 
@@ -56,7 +65,25 @@ def _is_int(value: Any) -> bool:
 
 
 def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    """True for int or finite float (NaN and inf are not accepted)."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    return isinstance(value, float) and math.isfinite(value)
+
+
+def _check_scalar(value: Any, context: str, key: str) -> None:
+    if isinstance(value, (str, int, bool)):
+        return
+    if isinstance(value, float):
+        if math.isfinite(value):
+            return
+        raise ExportError(f"{context}: '{key}' must be a finite number, got {value}")
+    raise ExportError(
+        f"{context}: '{key}' has unsupported type {type(value).__name__}; "
+        "only str, int, bool and finite float are allowed"
+    )
 
 
 def _require_non_empty_str(mapping: dict[str, Any], key: str, context: str) -> str:
@@ -80,21 +107,36 @@ def _resolve_input_path(raw: str, base_dir: pathlib.Path) -> pathlib.Path:
     return candidate
 
 
-def _scorer_commit() -> str:
+def _git_output(args: list[str]) -> str:
     try:
         result = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
+            ["git", *args],
             cwd=booklet.REPO_ROOT,
             capture_output=True,
             text=True,
             check=True,
         )
     except (OSError, subprocess.CalledProcessError) as exc:
-        raise ExportError(f"cannot read git HEAD commit: {exc}") from exc
-    commit = result.stdout.strip()
+        raise ExportError(f"git {' '.join(args)} failed: {exc}") from exc
+    return result.stdout
+
+
+def _scorer_commit(allow_dirty: bool = False) -> str:
+    status = _git_output(["status", "--porcelain", "--", "buildtest"])
+    is_dirty = bool(status.strip())
+    if is_dirty and not allow_dirty:
+        raise ExportError("buildtest has uncommitted changes; commit them or pass --allow-dirty")
+    commit = _git_output(["rev-parse", "--short", "HEAD"]).strip()
     if not commit:
         raise ExportError("git rev-parse --short HEAD returned empty output")
+    if is_dirty:
+        commit = commit + "+dirty"
     return commit
+
+
+def _make_drop_dir(path: pathlib.Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, _DIR_MODE)
 
 
 def _atomic_write_bytes(path: pathlib.Path, data: bytes) -> None:
@@ -110,6 +152,7 @@ def _atomic_write_bytes(path: pathlib.Path, data: bytes) -> None:
         ) as handle:
             tmp_path = handle.name
             handle.write(data)
+        os.chmod(tmp_path, _FILE_MODE)
         os.replace(tmp_path, path)
     except BaseException:
         if tmp_path and os.path.exists(tmp_path):
@@ -122,7 +165,11 @@ def _atomic_write_text(path: pathlib.Path, text: str) -> None:
 
 
 def _atomic_write_json(path: pathlib.Path, payload: Any) -> None:
-    _atomic_write_text(path, json.dumps(payload, indent=1) + "\n")
+    try:
+        text = json.dumps(payload, indent=1, allow_nan=False)
+    except ValueError as exc:
+        raise ExportError(f"cannot write {path}: {exc}") from exc
+    _atomic_write_text(path, text + "\n")
 
 
 def _read_json_object(path: pathlib.Path) -> dict[str, Any]:
@@ -183,7 +230,7 @@ def _validate_score_data(
     if not _is_int(turn):
         raise ExportError(f"{score_path}: 'turn' must be an integer")
     if not isinstance(shift, list) or len(shift) != 3 or not all(_is_number(v) for v in shift):
-        raise ExportError(f"{score_path}: 'shift' must be a 3-element numeric list")
+        raise ExportError(f"{score_path}: 'shift' must be a 3-element list of finite numbers")
     scored_of = score_data.get("of")
     if not _is_int(scored_of) or scored_of != len(truth_bricks):
         raise ExportError(
@@ -248,7 +295,7 @@ def _extract_run_meta(
         raise ExportError(f"{run_json_path}: 'meta' must be a JSON object")
     cost_usd = meta.get("cost")
     if not _is_number(cost_usd):
-        raise ExportError(f"{run_json_path}: meta.cost must be a number")
+        raise ExportError(f"{run_json_path}: meta.cost must be a finite number")
     tokens_in = meta.get("tokens_in")
     if not _is_int(tokens_in):
         raise ExportError(f"{run_json_path}: meta.tokens_in must be an integer")
@@ -261,32 +308,52 @@ def _extract_run_meta(
     elif _is_number(seconds):
         duration_s = None if seconds == 0 else seconds
     else:
-        raise ExportError(f"{run_json_path}: meta.seconds must be a number")
+        raise ExportError(f"{run_json_path}: meta.seconds must be a finite number")
     return duration_s, cost_usd, tokens_in, tokens_out
 
 
-def _export_single_run(
+def _validate_run_entry(
     build_id: str,
-    truth_bricks: list[score.Brick],
+    run_index: int,
     run_cfg: dict[str, Any],
     toml_dir: pathlib.Path,
-    out_path: pathlib.Path,
-    scorer_commit: str,
-) -> str:
-    model_id = _require_plain_id(run_cfg, "model_id", f"build {build_id} run")
-    model_name = _require_non_empty_str(run_cfg, "model_name", f"build {build_id} run")
-    provider = _require_non_empty_str(run_cfg, "provider", f"build {build_id} run")
-    effort = _require_non_empty_str(run_cfg, "effort", f"build {build_id} run")
+) -> dict[str, Any]:
+    context = f"build {build_id} run entry {run_index}"
+    for key, value in run_cfg.items():
+        _check_scalar(value, context, key)
+    model_id = _require_plain_id(run_cfg, "model_id", context)
+    model_name = _require_non_empty_str(run_cfg, "model_name", context)
+    provider = _require_non_empty_str(run_cfg, "provider", context)
+    effort = _require_non_empty_str(run_cfg, "effort", context)
     n = run_cfg.get("n")
     if not _is_int(n) or n < 1:
-        raise ExportError(f"build {build_id} run: 'n' must be a positive integer")
-    run_date = _require_non_empty_str(run_cfg, "run_date", f"build {build_id} run")
-    price_basis = run_cfg.get("price_basis", "batch")
-    if not isinstance(price_basis, str) or not price_basis:
-        raise ExportError(f"build {build_id} run: 'price_basis' must be a non-empty string")
-    raw_dir = _require_non_empty_str(run_cfg, "dir", f"build {build_id} run")
-    run_dir = _resolve_input_path(raw_dir, toml_dir)
+        raise ExportError(f"{context}: 'n' must be a positive integer")
+    run_date = _require_non_empty_str(run_cfg, "run_date", context)
+    price_basis = run_cfg.get("price_basis")
+    if price_basis not in _PRICE_BASES:
+        raise ExportError(f"{context}: 'price_basis' must be \"batch\" or \"list\", got {price_basis!r}")
+    raw_dir = _require_non_empty_str(run_cfg, "dir", context)
+    return {
+        "run_id": f"{model_id}-{build_id}-{n}",
+        "model_id": model_id,
+        "model_name": model_name,
+        "provider": provider,
+        "effort": effort,
+        "run_date": run_date,
+        "price_basis": price_basis,
+        "run_dir": _resolve_input_path(raw_dir, toml_dir),
+        "place": context,
+    }
 
+
+def _prepare_run(
+    build_id: str,
+    truth_bricks: list[score.Brick],
+    fields: dict[str, Any],
+    scorer_commit: str,
+) -> tuple[dict[str, Any], str]:
+    """Read and check one run directory. Returns the run payload and the moved LDR text."""
+    run_dir = fields["run_dir"]
     build_ldr_path = run_dir / "build.ldr"
     if not build_ldr_path.is_file():
         raise ExportError(f"missing required file: {build_ldr_path}")
@@ -300,6 +367,8 @@ def _export_single_run(
             f"{summary_path}: run is not finished (stop_reason={summary_data.get('stop_reason')!r})"
         )
     run_data = _read_json_object(run_json_path)
+    if run_data.get("mode") != _RUN_MODE:
+        raise ExportError(f"{run_json_path}: mode must be {_RUN_MODE!r}, got {run_data.get('mode')!r}")
     score_data = _read_json_object(score_path)
 
     run_bricks = score.load_ldr(build_ldr_path)
@@ -331,17 +400,16 @@ def _export_single_run(
     left_out = score.missing_truth_indices(truth_bricks, run_bricks, pairs, turn, shift_arr)
     duration_s, cost_usd, tokens_in, tokens_out = _extract_run_meta(run_data, run_json_path)
 
-    run_id = f"{model_id}-{build_id}-{n}"
     run_payload = {
         "schema": SCHEMA_VERSION,
-        "run_id": run_id,
-        "model_name": model_name,
-        "provider": provider,
-        "model_id": model_id,
-        "effort": effort,
+        "run_id": fields["run_id"],
+        "model_name": fields["model_name"],
+        "provider": fields["provider"],
+        "model_id": fields["model_id"],
+        "effort": fields["effort"],
         "harness_version": HARNESS_VERSION,
         "scorer_commit": scorer_commit,
-        "run_date": run_date,
+        "run_date": fields["run_date"],
         "build_id": build_id,
         "pieces_total": len(truth_bricks),
         "fully_right": fully_right,
@@ -357,50 +425,132 @@ def _export_single_run(
         "left_out": left_out,
         "duration_s": duration_s,
         "cost": {"kind": "usd", "usd": cost_usd},
-        "price_basis": price_basis,
+        "price_basis": fields["price_basis"],
         "tokens_in": tokens_in,
         "tokens_out": tokens_out,
         "status": "ok",
     }
     moved_ldr = _format_moved_ldr(run_bricks, turn, shift_arr)
-    _atomic_write_text(out_path / "models" / f"{run_id}.ldr", moved_ldr)
-    _atomic_write_json(out_path / "runs" / f"{run_id}.json", run_payload)
-    return run_id
+    return run_payload, moved_ldr
 
 
-def export_builds(builds_path: str | pathlib.Path, out_dir: str | pathlib.Path) -> dict[str, Any]:
-    """Export all builds and runs listed in builds_path into out_dir."""
-    out_path = pathlib.Path(out_dir).resolve()
-    if booklet.is_inside_repo(out_path):
-        raise ExportError(f"drop folder {out_path} is inside the repository; write output outside it")
-    toml_path = pathlib.Path(builds_path).resolve()
-    manifest = _read_toml(toml_path)
+def _check_out_dir(out_path: pathlib.Path) -> None:
+    if not out_path.exists():
+        return
+    if not out_path.is_dir():
+        raise ExportError(f"drop folder {out_path} exists and is not a directory")
+    if any(out_path.iterdir()):
+        raise ExportError(f"drop folder {out_path} is not empty; use a new or empty folder")
+
+
+def _validate_manifest(
+    manifest: dict[str, Any],
+    toml_path: pathlib.Path,
+    scorer_commit: str,
+) -> list[dict[str, Any]]:
+    """First pass over the whole manifest and all run directories. Writes nothing."""
     build_entries = manifest.get("build")
     if not isinstance(build_entries, list) or not build_entries:
         raise ExportError(f"{toml_path}: expected at least one [[build]] entry")
 
-    scorer_commit = _scorer_commit()
-    seen_builds: set[str] = set()
-    seen_runs: set[str] = set()
-    exported_builds: list[dict[str, Any]] = []
-    for build_cfg in build_entries:
+    build_places: dict[str, str] = {}
+    run_places: dict[str, str] = {}
+    prepared: list[dict[str, Any]] = []
+    for build_index, build_cfg in enumerate(build_entries, start=1):
         if not isinstance(build_cfg, dict):
             raise ExportError(f"{toml_path}: each [[build]] entry must be a table")
-        build_id = _require_plain_id(build_cfg, "build_id", "[[build]]")
-        if build_id in seen_builds:
-            raise ExportError(f"duplicate build_id: {build_id}")
-        seen_builds.add(build_id)
-        name = _require_non_empty_str(build_cfg, "name", f"build {build_id}")
-        model_dir = _resolve_input_path(_require_non_empty_str(build_cfg, "model_dir", f"build {build_id}"), toml_path.parent)
+        build_place = f"[[build]] entry {build_index}"
+        build_id = _require_plain_id(build_cfg, "build_id", build_place)
+        if build_id in build_places:
+            raise ExportError(
+                f"duplicate build_id {build_id}: {build_places[build_id]} and {build_place}"
+            )
+        build_places[build_id] = build_place
+        context = f"build {build_id}"
+        for key, value in build_cfg.items():
+            if key in ("build", "run"):
+                continue
+            _check_scalar(value, context, key)
+        name = _require_non_empty_str(build_cfg, "name", context)
+        model_dir_text = _require_non_empty_str(build_cfg, "model_dir", context)
+        model_dir = _resolve_input_path(model_dir_text, toml_path.parent)
         truth_path = model_dir / "truth.ldr"
         if not truth_path.is_file():
             raise ExportError(f"missing truth.ldr in {model_dir}")
         truth_bricks = score.load_ldr(truth_path)
-        steps_count = len({brick.step for brick in truth_bricks})
+        if not truth_bricks:
+            raise ExportError(f"truth.ldr in {model_dir} has zero bricks")
 
+        runs = build_cfg.get("run", [])
+        if not isinstance(runs, list):
+            raise ExportError(f"{context}: 'run' must be an array of tables")
+        run_fields: list[dict[str, Any]] = []
+        for run_index, run_cfg in enumerate(runs, start=1):
+            if not isinstance(run_cfg, dict):
+                raise ExportError(f"{context}: each [[build.run]] entry must be a table")
+            fields = _validate_run_entry(build_id, run_index, run_cfg, toml_path.parent)
+            run_id = fields["run_id"]
+            if run_id in run_places:
+                raise ExportError(
+                    f"duplicate run_id {run_id}: {run_places[run_id]} and {fields['place']}"
+                )
+            run_places[run_id] = fields["place"]
+            run_fields.append(fields)
+        prepared.append(
+            {
+                "build_cfg": build_cfg,
+                "build_id": build_id,
+                "name": name,
+                "truth_path": truth_path,
+                "truth_bricks": truth_bricks,
+                "runs": run_fields,
+            }
+        )
+
+    for run_id, run_place in run_places.items():
+        if run_id in build_places:
+            raise ExportError(
+                f"run_id {run_id} ({run_place}) equals build_id {run_id} ({build_places[run_id]})"
+            )
+
+    for item in prepared:
+        for fields in item["runs"]:
+            payload, moved_ldr = _prepare_run(
+                item["build_id"], item["truth_bricks"], fields, scorer_commit
+            )
+            fields["payload"] = payload
+            fields["moved_ldr"] = moved_ldr
+    return prepared
+
+
+def export_builds(
+    builds_path: str | pathlib.Path,
+    out_dir: str | pathlib.Path,
+    allow_dirty: bool = False,
+) -> dict[str, Any]:
+    """Export all builds and runs listed in builds_path into out_dir."""
+    out_path = pathlib.Path(out_dir).resolve()
+    if booklet.is_inside_repo(out_path):
+        raise ExportError(f"drop folder {out_path} is inside the repository; write output outside it")
+    _check_out_dir(out_path)
+    toml_path = pathlib.Path(builds_path).resolve()
+    manifest = _read_toml(toml_path)
+    scorer_commit = _scorer_commit(allow_dirty)
+    prepared = _validate_manifest(manifest, toml_path, scorer_commit)
+
+    _make_drop_dir(out_path)
+    _make_drop_dir(out_path / "models")
+    _make_drop_dir(out_path / "runs")
+    exported_builds: list[dict[str, Any]] = []
+    run_count = 0
+    for item in prepared:
+        build_cfg = item["build_cfg"]
+        build_id = item["build_id"]
+        truth_bricks = item["truth_bricks"]
+        steps_count = len({brick.step for brick in truth_bricks})
         build_record: dict[str, Any] = {
             "build_id": build_id,
-            "name": name,
+            "name": item["name"],
             "pieces": len(truth_bricks),
             "steps": steps_count,
         }
@@ -409,27 +559,27 @@ def export_builds(builds_path: str | pathlib.Path, out_dir: str | pathlib.Path) 
                 build_record[meta_key] = build_cfg[meta_key]
         exported_builds.append(build_record)
 
-        _atomic_write_bytes(out_path / "models" / f"{build_id}.ldr", truth_path.read_bytes())
-        runs = build_cfg.get("run", [])
-        if not isinstance(runs, list):
-            raise ExportError(f"build {build_id}: 'run' must be an array of tables")
-        for run_cfg in runs:
-            if not isinstance(run_cfg, dict):
-                raise ExportError(f"build {build_id}: each [[build.run]] entry must be a table")
-            run_id = _export_single_run(build_id, truth_bricks, run_cfg, toml_path.parent, out_path, scorer_commit)
-            if run_id in seen_runs:
-                raise ExportError(f"duplicate run_id: {run_id}")
-            seen_runs.add(run_id)
+        _atomic_write_bytes(out_path / "models" / f"{build_id}.ldr", item["truth_path"].read_bytes())
+        for fields in item["runs"]:
+            run_id = fields["run_id"]
+            _atomic_write_text(out_path / "models" / f"{run_id}.ldr", fields["moved_ldr"])
+            _atomic_write_json(out_path / "runs" / f"{run_id}.json", fields["payload"])
+            run_count += 1
 
     builds_payload = {"schema": SCHEMA_VERSION, "builds": exported_builds}
     _atomic_write_json(out_path / "builds.json", builds_payload)
-    return {"builds": len(exported_builds), "runs": len(seen_runs)}
+    return {"builds": len(exported_builds), "runs": run_count}
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Export finished build-test runs into a drop folder.")
     parser.add_argument("--out", required=True, help="Output drop folder (outside the repository).")
     parser.add_argument("--builds", required=True, help="TOML manifest listing builds and runs.")
+    parser.add_argument(
+        "--allow-dirty",
+        action="store_true",
+        help="Export even when buildtest has uncommitted changes (stamps +dirty).",
+    )
     return parser
 
 
@@ -437,7 +587,7 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entry point for buildtest.export."""
     args = _build_parser().parse_args(argv)
     try:
-        counts = export_builds(args.builds, args.out)
+        counts = export_builds(args.builds, args.out, allow_dirty=args.allow_dirty)
     except (ExportError, OSError, ValueError, ldraw.LibraryError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
