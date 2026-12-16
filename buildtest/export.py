@@ -14,7 +14,10 @@ Rule for ``left_out``:
 
 Order of work:
     The whole manifest and every run directory are read and validated first.
-    Files are written only after that pass succeeded, and ``builds.json`` last.
+    All writes go to a hidden staging folder next to ``--out``, with
+    ``builds.json`` last. ``--out`` appears only at the end, when the staging
+    folder is moved onto it. On any error the staging folder is removed and
+    ``--out`` is left untouched.
 """
 
 from __future__ import annotations
@@ -24,6 +27,8 @@ import json
 import math
 import os
 import pathlib
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -48,7 +53,22 @@ _BUILD_META_KEYS = (
     "licence_checked",
     "random_baseline",
 )
-_TOLERANCE_KEYS = ("4", "8", "20")
+_BUILD_CORE_KEYS = ("build_id", "name", "model_dir", "run")
+_KNOWN_BUILD_KEYS = _BUILD_CORE_KEYS + _BUILD_META_KEYS
+_KNOWN_RUN_KEYS = (
+    "model_id",
+    "model_name",
+    "provider",
+    "effort",
+    "n",
+    "dir",
+    "run_date",
+    "price_basis",
+    "attempt",
+    "repeat_reason",
+    "repeat_extra_usd",
+)
+_TOLERANCE_KEYS =("4", "8", "20")
 _PRICE_BASES = ("batch", "list")
 _RUN_MODE = "one-answer"
 _FILE_MODE = 0o644
@@ -71,6 +91,12 @@ def _is_number(value: Any) -> bool:
     if isinstance(value, int):
         return True
     return isinstance(value, float) and math.isfinite(value)
+
+
+def _check_known_keys(table: dict[str, Any], known: tuple[str, ...], context: str, table_name: str) -> None:
+    unknown = sorted(key for key in table if key not in known)
+    if unknown:
+        raise ExportError(f"{context}: unknown key(s) {', '.join(unknown)} in {table_name}")
 
 
 def _check_scalar(value: Any, context: str, key: str) -> None:
@@ -122,7 +148,7 @@ def _git_output(args: list[str]) -> str:
 
 
 def _scorer_commit(allow_dirty: bool = False) -> str:
-    status = _git_output(["status", "--porcelain", "--", "buildtest"])
+    status = _git_output(["status", "--porcelain", "--untracked-files=no", "--", "buildtest"])
     is_dirty = bool(status.strip())
     if is_dirty and not allow_dirty:
         raise ExportError("buildtest has uncommitted changes; commit them or pass --allow-dirty")
@@ -135,8 +161,11 @@ def _scorer_commit(allow_dirty: bool = False) -> str:
 
 
 def _make_drop_dir(path: pathlib.Path) -> None:
+    """Create the folder if needed. Only a folder created here gets the drop mode."""
+    already_there = path.exists()
     path.mkdir(parents=True, exist_ok=True)
-    os.chmod(path, _DIR_MODE)
+    if not already_there:
+        os.chmod(path, _DIR_MODE)
 
 
 def _atomic_write_bytes(path: pathlib.Path, data: bytes) -> None:
@@ -294,21 +323,21 @@ def _extract_run_meta(
     if not isinstance(meta, dict):
         raise ExportError(f"{run_json_path}: 'meta' must be a JSON object")
     cost_usd = meta.get("cost")
-    if not _is_number(cost_usd):
-        raise ExportError(f"{run_json_path}: meta.cost must be a finite number")
+    if not _is_number(cost_usd) or cost_usd < 0:
+        raise ExportError(f"{run_json_path}: meta.cost must be a finite number >= 0")
     tokens_in = meta.get("tokens_in")
-    if not _is_int(tokens_in):
-        raise ExportError(f"{run_json_path}: meta.tokens_in must be an integer")
+    if not _is_int(tokens_in) or tokens_in < 0:
+        raise ExportError(f"{run_json_path}: meta.tokens_in must be an integer >= 0")
     tokens_out = meta.get("tokens_out")
-    if not _is_int(tokens_out):
-        raise ExportError(f"{run_json_path}: meta.tokens_out must be an integer")
+    if not _is_int(tokens_out) or tokens_out < 0:
+        raise ExportError(f"{run_json_path}: meta.tokens_out must be an integer >= 0")
     seconds = meta.get("seconds")
     if seconds is None:
         duration_s: float | int | None = None
-    elif _is_number(seconds):
+    elif _is_number(seconds) and seconds >= 0:
         duration_s = None if seconds == 0 else seconds
     else:
-        raise ExportError(f"{run_json_path}: meta.seconds must be a finite number")
+        raise ExportError(f"{run_json_path}: meta.seconds must be a finite number >= 0")
     return duration_s, cost_usd, tokens_in, tokens_out
 
 
@@ -319,6 +348,7 @@ def _validate_run_entry(
     toml_dir: pathlib.Path,
 ) -> dict[str, Any]:
     context = f"build {build_id} run entry {run_index}"
+    _check_known_keys(run_cfg, _KNOWN_RUN_KEYS, context, "[[build.run]]")
     for key, value in run_cfg.items():
         _check_scalar(value, context, key)
     model_id = _require_plain_id(run_cfg, "model_id", context)
@@ -333,6 +363,25 @@ def _validate_run_entry(
     if price_basis not in _PRICE_BASES:
         raise ExportError(f"{context}: 'price_basis' must be \"batch\" or \"list\", got {price_basis!r}")
     raw_dir = _require_non_empty_str(run_cfg, "dir", context)
+    attempt = run_cfg.get("attempt", 1)
+    if not _is_int(attempt) or attempt < 1:
+        raise ExportError(f"{context}: 'attempt' must be an integer >= 1")
+    repeat_reason = None
+    repeat_extra_usd = None
+    if attempt == 1:
+        if "repeat_reason" in run_cfg or "repeat_extra_usd" in run_cfg:
+            raise ExportError(
+                f"{context}: 'repeat_reason' and 'repeat_extra_usd' are only allowed when attempt > 1"
+            )
+    else:
+        if "repeat_reason" not in run_cfg or "repeat_extra_usd" not in run_cfg:
+            raise ExportError(
+                f"{context}: attempt {attempt} needs both 'repeat_reason' and 'repeat_extra_usd'"
+            )
+        repeat_reason = _require_non_empty_str(run_cfg, "repeat_reason", context)
+        repeat_extra_usd = run_cfg["repeat_extra_usd"]
+        if not _is_number(repeat_extra_usd) or repeat_extra_usd < 0:
+            raise ExportError(f"{context}: 'repeat_extra_usd' must be a finite number >= 0")
     return {
         "run_id": f"{model_id}-{build_id}-{n}",
         "model_id": model_id,
@@ -341,6 +390,9 @@ def _validate_run_entry(
         "effort": effort,
         "run_date": run_date,
         "price_basis": price_basis,
+        "attempt": attempt,
+        "repeat_reason": repeat_reason,
+        "repeat_extra_usd": repeat_extra_usd,
         "run_dir": _resolve_input_path(raw_dir, toml_dir),
         "place": context,
     }
@@ -391,6 +443,10 @@ def _prepare_run(
     steps_before = score_data.get("steps_before_first_mistake")
     if not _is_int(steps_before) or steps_before < 0:
         raise ExportError(f"{score_path}: 'steps_before_first_mistake' must be a non-negative integer")
+    if steps_before > steps_obj["of"]:
+        raise ExportError(
+            f"{score_path}: 'steps_before_first_mistake' ({steps_before}) is above steps total ({steps_obj['of']})"
+        )
 
     steps_total = steps_obj["of"]
     steps_fully_right = steps_obj["right"]
@@ -426,10 +482,14 @@ def _prepare_run(
         "duration_s": duration_s,
         "cost": {"kind": "usd", "usd": cost_usd},
         "price_basis": fields["price_basis"],
-        "tokens_in": tokens_in,
-        "tokens_out": tokens_out,
-        "status": "ok",
+        "attempt": fields["attempt"],
     }
+    if fields["attempt"] > 1:
+        run_payload["repeat_reason"] = fields["repeat_reason"]
+        run_payload["repeat_extra_usd"] = fields["repeat_extra_usd"]
+    run_payload["tokens_in"] = tokens_in
+    run_payload["tokens_out"] = tokens_out
+    run_payload["status"] = "ok"
     moved_ldr = _format_moved_ldr(run_bricks, turn, shift_arr)
     return run_payload, moved_ldr
 
@@ -439,7 +499,8 @@ def _check_out_dir(out_path: pathlib.Path) -> None:
         return
     if not out_path.is_dir():
         raise ExportError(f"drop folder {out_path} exists and is not a directory")
-    if any(out_path.iterdir()):
+    entries = [entry for entry in out_path.iterdir() if entry.name != ".DS_Store"]
+    if entries:
         raise ExportError(f"drop folder {out_path} is not empty; use a new or empty folder")
 
 
@@ -453,22 +514,24 @@ def _validate_manifest(
     if not isinstance(build_entries, list) or not build_entries:
         raise ExportError(f"{toml_path}: expected at least one [[build]] entry")
 
-    build_places: dict[str, str] = {}
-    run_places: dict[str, str] = {}
+    build_places: dict[str, tuple[str, str]] = {}
+    run_places: dict[str, tuple[str, str]] = {}
     prepared: list[dict[str, Any]] = []
     for build_index, build_cfg in enumerate(build_entries, start=1):
         if not isinstance(build_cfg, dict):
             raise ExportError(f"{toml_path}: each [[build]] entry must be a table")
         build_place = f"[[build]] entry {build_index}"
         build_id = _require_plain_id(build_cfg, "build_id", build_place)
-        if build_id in build_places:
+        build_key = build_id.casefold()
+        if build_key in build_places:
             raise ExportError(
-                f"duplicate build_id {build_id}: {build_places[build_id]} and {build_place}"
+                f"duplicate build_id {build_id}: {build_places[build_key][1]} and {build_place}"
             )
-        build_places[build_id] = build_place
+        build_places[build_key] = (build_id, build_place)
         context = f"build {build_id}"
+        _check_known_keys(build_cfg, _KNOWN_BUILD_KEYS, context, "[[build]]")
         for key, value in build_cfg.items():
-            if key in ("build", "run"):
+            if key == "run":
                 continue
             _check_scalar(value, context, key)
         name = _require_non_empty_str(build_cfg, "name", context)
@@ -477,6 +540,7 @@ def _validate_manifest(
         truth_path = model_dir / "truth.ldr"
         if not truth_path.is_file():
             raise ExportError(f"missing truth.ldr in {model_dir}")
+        truth_bytes = truth_path.read_bytes()
         truth_bricks = score.load_ldr(truth_path)
         if not truth_bricks:
             raise ExportError(f"truth.ldr in {model_dir} has zero bricks")
@@ -490,27 +554,29 @@ def _validate_manifest(
                 raise ExportError(f"{context}: each [[build.run]] entry must be a table")
             fields = _validate_run_entry(build_id, run_index, run_cfg, toml_path.parent)
             run_id = fields["run_id"]
-            if run_id in run_places:
+            run_key = run_id.casefold()
+            if run_key in run_places:
                 raise ExportError(
-                    f"duplicate run_id {run_id}: {run_places[run_id]} and {fields['place']}"
+                    f"duplicate run_id {run_id}: {run_places[run_key][1]} and {fields['place']}"
                 )
-            run_places[run_id] = fields["place"]
+            run_places[run_key] = (run_id, fields["place"])
             run_fields.append(fields)
         prepared.append(
             {
                 "build_cfg": build_cfg,
                 "build_id": build_id,
                 "name": name,
-                "truth_path": truth_path,
+                "truth_bytes": truth_bytes,
                 "truth_bricks": truth_bricks,
                 "runs": run_fields,
             }
         )
 
-    for run_id, run_place in run_places.items():
-        if run_id in build_places:
+    for run_key, (run_id, run_place) in run_places.items():
+        if run_key in build_places:
+            build_id, build_place = build_places[run_key]
             raise ExportError(
-                f"run_id {run_id} ({run_place}) equals build_id {run_id} ({build_places[run_id]})"
+                f"run_id {run_id} ({run_place}) equals build_id {build_id} ({build_place})"
             )
 
     for item in prepared:
@@ -538,9 +604,33 @@ def export_builds(
     scorer_commit = _scorer_commit(allow_dirty)
     prepared = _validate_manifest(manifest, toml_path, scorer_commit)
 
-    _make_drop_dir(out_path)
-    _make_drop_dir(out_path / "models")
-    _make_drop_dir(out_path / "runs")
+    out_existed = out_path.exists()
+    if out_existed:
+        out_mode = stat.S_IMODE(out_path.stat().st_mode)
+    else:
+        out_mode = _DIR_MODE
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    staging_path = out_path.parent / f".{out_path.name}.tmp-{os.getpid()}"
+    staging_path.mkdir()
+    try:
+        os.chmod(staging_path, _DIR_MODE)
+        counts = _write_drop(staging_path, prepared)
+        os.chmod(staging_path, out_mode)
+        if out_existed:
+            ds_store = out_path / ".DS_Store"
+            if ds_store.exists():
+                ds_store.unlink()
+        os.replace(staging_path, out_path)
+    except BaseException:
+        shutil.rmtree(staging_path, ignore_errors=True)
+        raise
+    return counts
+
+
+def _write_drop(drop_path: pathlib.Path, prepared: list[dict[str, Any]]) -> dict[str, Any]:
+    """Write every file of the drop into drop_path, with builds.json last."""
+    _make_drop_dir(drop_path / "models")
+    _make_drop_dir(drop_path / "runs")
     exported_builds: list[dict[str, Any]] = []
     run_count = 0
     for item in prepared:
@@ -559,15 +649,15 @@ def export_builds(
                 build_record[meta_key] = build_cfg[meta_key]
         exported_builds.append(build_record)
 
-        _atomic_write_bytes(out_path / "models" / f"{build_id}.ldr", item["truth_path"].read_bytes())
+        _atomic_write_bytes(drop_path / "models" / f"{build_id}.ldr", item["truth_bytes"])
         for fields in item["runs"]:
             run_id = fields["run_id"]
-            _atomic_write_text(out_path / "models" / f"{run_id}.ldr", fields["moved_ldr"])
-            _atomic_write_json(out_path / "runs" / f"{run_id}.json", fields["payload"])
+            _atomic_write_text(drop_path / "models" / f"{run_id}.ldr", fields["moved_ldr"])
+            _atomic_write_json(drop_path / "runs" / f"{run_id}.json", fields["payload"])
             run_count += 1
 
     builds_payload = {"schema": SCHEMA_VERSION, "builds": exported_builds}
-    _atomic_write_json(out_path / "builds.json", builds_payload)
+    _atomic_write_json(drop_path / "builds.json", builds_payload)
     return {"builds": len(exported_builds), "runs": run_count}
 
 
