@@ -11,7 +11,7 @@ The test shows how well an AI model can
 - notice and fix its own mistakes,
 - stay accurate over many steps that build on each other.
 
-**First results:** [ulef1005.github.io/build-test](https://ulef1005.github.io/build-test/)
+**Results:** [brick-work.app/build-test](https://brick-work.app/build-test/)
 
 **Status:** early version. Eight AI models have built the first test build, a house of 106 bricks, one to four times each. That is too little for a ranking.
 
